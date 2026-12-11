@@ -92,3 +92,13 @@
 | 推送 main | `34b305a..c66ce9c`，本地与远端 main 已同步（0 ahead / 0 behind） |
 
 > 保留的远端修复：LAN 反代 `selfHandleResponse` 统一转发（修复重复写响应导致的 HPE_CLOSED_CONNECTION）、HTML 注入 32MB 上限、CI Linux 无沙箱冒烟、市场夹具入仓。
+
+## 合并后重建产物（17:30）
+
+| 产物 | 架构 | 校验 |
+| --- | --- | --- |
+| `DeepSeek Harness-0.2.0-arm64.dmg` / `-arm64-mac.zip` | arm64 | 主二进制 arm64；实际启动通过（token→cookie、LAN cookie、chrome 注入、mini warmup、模型列表均正常） |
+| `DeepSeek Harness-0.2.0.dmg` / `-mac.zip` | x86_64 | 主二进制 x86_64；`verify-native` darwin-x64 全绿 |
+| 原生模块 | 双架构 | verify-native：sharp/koffi/node-pty/require-builtin + 版本对齐 + runtime 全绿 |
+
+> 本轮产物由合并后的 main（86e49a8）重新打包，不再是合并前的旧包。
