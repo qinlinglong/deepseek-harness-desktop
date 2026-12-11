@@ -106,6 +106,7 @@ const ICON_FILES = {
 // 56px（~42pt 空白条），必须把左右列压为 0 —— 否则迷你窗左侧出现无意义竖条。
 const MINI_CSS = `
 [data-slot="sidebar"] { display: none !important; }
+[data-slot="rightbar"] { display: none !important; }
 [data-slot="details"] { display: none !important; }
 [class$="_frame"] { grid-template-columns: 0px 1fr 0px !important; }
 `
@@ -125,6 +126,14 @@ let miniPinned = true
 let floatGrab = null
 let serverProc = null
 let serverPort = null
+// dsh 0.2+ 的 web profile 启动后打印带一次性 launch token 的入口 URL
+// （`dsh web: http://127.0.0.1:PORT/?token=…`）。直接 GET `/` 返回 401，
+// 必须先用该 URL 换签名 cookie（`dsh-auth-<hash>`），之后同源请求才放行。
+// 每个 Electron session（主窗 / 迷你窗 persist:mini）都要各自走一次 token；
+// token 在进程生命周期内可重复换取，因此缓存 URL 即可，无需自己管 cookie。
+let localEntryUrl = '' // 带 token 的入口 URL（0.1.x 无 token，保持空）
+let localBaseUrl = '' // 不带 token 的根 URL（用于状态展示/兜底）
+let upstreamAuthCookie = '' // LAN 代理注入上游的 dsh-auth-* cookie
 // remote 模式是否成功加载过目标页面：backToMainUI 未成功过则不再硬连
 // （避免回到一个从未可达的地址，卡在"正在启动服务"）
 let remoteConnectedOnce = false
@@ -529,6 +538,10 @@ function sanitizeLog(text) {
     .replace(/(authorization:\s*)[^\s;]+/gi, '$1***')
     .replace(/(https?:\/\/)[^/\s@]+@/g, '$1***@') // URL 中的 user:pass@（含 :）
     .replace(/dsh_session=[A-Za-z0-9]+/g, 'dsh_session=***')
+    // dsh 0.2+ 启动 URL 带 launch token：换完 cookie 后 token 仍在 URL 里，
+    // 不能写进日志（等同凭据）。
+    .replace(/([?&]token=)[^\s&#]+/g, '$1***')
+    .replace(/(dsh-auth-[A-Za-z0-9]+=)[^\s;]+/g, '$1***')
 }
 
 function dshBinPath() {
@@ -537,6 +550,61 @@ function dshBinPath() {
     p = p.replace('app.asar', 'app.asar.unpacked')
   }
   return p
+}
+
+// dsh home 统一口径：dsh CLI 认 DSH_HOME，桌面壳里写 settings/profile 也必须跟随，
+// 否则用户把 DSH_HOME 指到别处时，壳会改错目录（甚至因 ~/.dsh 不可写而失败）。
+function dshHomeDir() {
+  const env = process.env.DSH_HOME
+  if (env) {
+    try { return path.resolve(env) } catch (_) {}
+  }
+  return path.join(app.getPath('home'), '.dsh')
+}
+
+// ---------------- dsh 0.2+ 启动入口 URL（带 launch token） ----------------
+// 0.2 起 web profile 的根路径不再无条件可读：未换 cookie 时 `/` 直接 401。
+// 启动输出里 `dsh web: <url>` 的 URL 带 `?token=`，用它换 `dsh-auth-*` 签名
+// cookie 后，同源的 `/` 才放行。这里只缓存 URL，cookie 交由各 session 自己拿。
+function adoptEntryUrl(raw) {
+  try {
+    const u = new URL(raw)
+    localBaseUrl = u.origin + '/'
+    if (u.searchParams.get('token')) {
+      localEntryUrl = raw
+      log('main', `入口 URL 已就绪（带 launch token，${u.origin}）`)
+    }
+  } catch (_) {}
+}
+
+// 给窗口/webview 加载用：优先带 token 的入口 URL，其次根 URL。
+// 必须在 waitReady 之后调用（见 waitForEntryUrl）。
+function localEntryForWindows() {
+  if (localEntryUrl) return localEntryUrl
+  if (localBaseUrl && serverPort) return localBaseUrl
+  return serverPort ? `http://127.0.0.1:${serverPort}/` : null
+}
+
+// 轮询等待 `dsh web:` 行出现（0.2 起 HTTP 已可探测但 token 行可能晚几毫秒）。
+// 0.1.x 的 `dsh web:` 无 token 时 adoptEntryUrl 只记 base，也算等到。
+function waitForEntryUrl(timeoutMs = 4000) {
+  // localBaseUrl 也算就绪：0.1.x 的 `dsh web:` 行没有 token，不必空等超时
+  if (localEntryUrl || localBaseUrl) return Promise.resolve(true)
+  return new Promise((resolve) => {
+    const deadline = Date.now() + timeoutMs
+    const timer = setInterval(() => {
+      if (localEntryUrl || localBaseUrl) {
+        clearInterval(timer)
+        resolve(true)
+        return
+      }
+      if (Date.now() > deadline) {
+        clearInterval(timer)
+        resolve(false)
+      }
+    }, 100)
+    if (timer.unref) timer.unref()
+  })
 }
 
 // ---------------- 运行时目录（runtime/，借鉴官方 Resources/runtime） ----------------
@@ -779,7 +847,7 @@ async function pluginEnv(homeDir) {
 
 function pnpmProfilePaths() {
   const pnpmBin = pnpmCliPath()
-  const profileDir = path.join(app.getPath('home'), '.dsh', 'profiles', 'web')
+  const profileDir = path.join(dshHomeDir(), 'profiles', 'web')
   return { pnpmBin, profileDir }
 }
 
@@ -961,7 +1029,7 @@ function isAllowedOrigin(url) {
 
 function ensureDarkTheme() {
   try {
-    const dir = path.join(app.getPath('home'), '.dsh')
+    const dir = dshHomeDir()
     const file = path.join(dir, 'settings.yaml')
     const data = fs.existsSync(file) ? (yaml.load(fs.readFileSync(file, 'utf8')) || {}) : {}
     const ui = data['ui-theme']
@@ -979,6 +1047,10 @@ function ensureDarkTheme() {
 function spawnServer(port) {
   const bin = dshBinPath()
   const cwd = app.getPath('home')
+  // 新进程 = 新 launch token：清掉上一代的入口 URL 与代理 cookie
+  localEntryUrl = ''
+  localBaseUrl = ''
+  upstreamAuthCookie = ''
   const args = ['--expose-internals', bin, 'web', '--host', '127.0.0.1', '--port', String(port), '--no-open']
   for (const ip of lanIPv4s()) args.push('--trusted-host', ip)
   log('main', `spawn dsh ${dshVersion} at http://127.0.0.1:${port} (cwd=${cwd}) trustedHosts=${lanIPv4s().join(',')}`)
@@ -1014,7 +1086,21 @@ function spawnServer(port) {
       child.emit('exit', -1, null)
     } catch (_) {}
   })
-  child.stdout.on('data', (d) => log('dsh', sanitizeLog(d.toString())))
+  // stdout 按行解析：`dsh web: <url>` 携带 launch token，必须原样保留给窗口加载。
+  // 分块可能是半行，用缓冲区拼行后再匹配（0.2 起这条行是唯一入口凭据来源）。
+  let stdoutBuf = ''
+  child.stdout.on('data', (d) => {
+    const text = d.toString()
+    log('dsh', sanitizeLog(text))
+    stdoutBuf += text
+    const lines = stdoutBuf.split(/\r?\n/)
+    stdoutBuf = lines.pop() || ''
+    for (const line of lines) {
+      const m = line.match(/dsh web:\s*(https?:\/\/\S+)/)
+      if (m) adoptEntryUrl(m[1])
+    }
+    if (stdoutBuf.length > 8192) stdoutBuf = stdoutBuf.slice(-8192)
+  })
   child.stderr.on('data', (d) => {
     const s = d.toString()
     lastDshErr = (lastDshErr + s).slice(-2048)
@@ -1025,6 +1111,8 @@ function spawnServer(port) {
     if (!isQuitting && serverProc === child) {
       serverProc = null
       serverPort = null
+      localEntryUrl = ''
+      upstreamAuthCookie = ''
       // 服务已死：局域网代理指向的端口随即失效，停止代理避免返回 Bad Gateway
       stopAuthProxy()
       sendStatus({ state: 'error', message: `服务意外退出 (code=${code})` })
@@ -1332,6 +1420,67 @@ function patchLoopbackJs(js) {
   return js.includes(LOOPBACK_PATCH_FROM) ? js.replace(LOOPBACK_PATCH_FROM, LOOPBACK_PATCH_TO) : js
 }
 
+// ---------------- 上游 dsh-auth cookie（0.2+） ----------------
+// 0.2 起 dsh 的 `/` 需要 launch token 换来的 `dsh-auth-*` 签名 cookie；
+// 局域网用户只持有本代理的 `dsh_session`，没有这个 cookie，直连会全站 401。
+// 代理启动时用入口 URL 换一份，然后注入到每个上游请求（含 WebSocket 升级）。
+function fetchUpstreamAuthCookie() {
+  if (!localEntryUrl) return Promise.resolve('')
+  return new Promise((resolve) => {
+    let settled = false
+    const done = (v) => {
+      if (settled) return
+      settled = true
+      resolve(v)
+    }
+    const req = http.get(localEntryUrl, { timeout: 5000 }, (res) => {
+      const cookies = res.headers['set-cookie'] || []
+      const hit = cookies.map(String).find((c) => /^\s*dsh-auth-[^=]+=/.test(c))
+      res.resume()
+      done(hit ? hit.split(';')[0].trim() : '')
+    })
+    req.on('error', () => done(''))
+    req.on('timeout', () => {
+      try { req.destroy() } catch (_) {}
+      done('')
+    })
+  })
+}
+
+async function refreshUpstreamAuthCookie() {
+  try {
+    const cookie = await fetchUpstreamAuthCookie()
+    if (cookie) {
+      upstreamAuthCookie = cookie
+      log('main', 'LAN 代理已获取上游 dsh-auth cookie')
+    } else if (localEntryUrl) {
+      log('main', 'LAN 代理未获取到上游 dsh-auth cookie（入口 URL 可能已失效）')
+    }
+  } catch (e) {
+    log('main', `LAN 代理获取上游 cookie 异常: ${e && e.message}`)
+  }
+}
+
+// 把上游认证 cookie 追加到代理请求（保留 LAN 客户端自己的 dsh_session 等 cookie）
+function injectUpstreamCookie(proxyReq) {
+  if (!upstreamAuthCookie) return
+  try {
+    const existing = proxyReq.getHeader('cookie')
+    proxyReq.setHeader('cookie', existing ? `${existing}; ${upstreamAuthCookie}` : upstreamAuthCookie)
+  } catch (_) {}
+}
+
+// 不把上游 `dsh-auth-*` cookie 透给局域网浏览器：那是本机服务凭据，
+// 泄露后任何拿到它的人都能绕过 dsh 自己的围栏直连 127.0.0.1 端口。
+function stripUpstreamAuthSetCookie(proxyRes) {
+  const sc = proxyRes.headers['set-cookie']
+  if (!sc) return
+  const list = Array.isArray(sc) ? sc : [sc]
+  const kept = list.filter((c) => !/^\s*dsh-auth-/.test(String(c)))
+  if (kept.length) proxyRes.headers['set-cookie'] = kept
+  else delete proxyRes.headers['set-cookie']
+}
+
 function startAuthProxy(lanPort, targetPort) {
   const proxy = httpProxy.createProxyServer({
     target: `http://127.0.0.1:${targetPort}`,
@@ -1344,6 +1493,8 @@ function startAuthProxy(lanPort, targetPort) {
     proxyTimeout: PROXY_TIMEOUT_MS,
     timeout: PROXY_TIMEOUT_MS,
   })
+  // 启动即换一份上游 cookie；失败时首个请求会 401，随后由 proxyRes 自愈
+  refreshUpstreamAuthCookie().catch(() => {})
   proxy.on('error', (err, _req, res) => {
     log('main', `proxy web error: ${err.message}`)
     try {
@@ -1364,12 +1515,23 @@ function startAuthProxy(lanPort, targetPort) {
       socket.destroy()
     } catch (_) {}
   })
-  // 把 Origin 一并改写为 loopback，保证 fence 的 same-origin 校验通过
+  // 把 Origin 一并改写为 loopback，保证 fence 的 same-origin 校验通过；
+  // 同时注入上游 dsh-auth cookie（0.2+ 的 `/` 与 /api 都要求签名 cookie）。
   proxy.on('proxyReq', (proxyReq, req) => {
     if (req.headers.origin) proxyReq.setHeader('origin', `http://127.0.0.1:${targetPort}`)
+    injectUpstreamCookie(proxyReq)
   })
   proxy.on('proxyReqWs', (proxyReq, req) => {
     if (req.headers.origin) proxyReq.setHeader('origin', `http://127.0.0.1:${targetPort}`)
+    injectUpstreamCookie(proxyReq)
+  })
+  // 上游认证 cookie 不下发；上游 401 时刷新一次 token（服务重启/轮换后自愈）
+  proxy.on('proxyRes', (proxyRes) => {
+    stripUpstreamAuthSetCookie(proxyRes)
+    if (proxyRes.statusCode === 401) {
+      log('main', '上游返回 401：刷新 dsh-auth cookie')
+      refreshUpstreamAuthCookie().catch(() => {})
+    }
   })
   // 给通过代理访问的 HTML 注入 crypto.randomUUID polyfill（修复局域网 IP 访问报错）
   proxy.on('proxyRes', (proxyRes, _req, res) => {
@@ -1477,6 +1639,10 @@ async function startServerWithRetry(gen) {
       return null
     }
     if (ready) {
+      // 0.2 起 HTTP 可达 ≠ 可访问：等 `dsh web:` 的 token URL 就绪再加载窗口，
+      // 否则主窗会停在 401。0.1.x 无 token，超时后按根 URL 兜底。
+      const gotEntry = await waitForEntryUrl()
+      if (!gotEntry) log('main', '未捕获 dsh web 入口 URL（无 token），按根 URL 加载（0.1.x 兼容）')
       log('main', `server ready at http://127.0.0.1:${port} (attempt ${attempt})`)
       return { port, child }
     }
@@ -1568,11 +1734,12 @@ async function applyConfig() {
         mainWindow.webContents.send('dsh:lan-address', { lanUrl, lanIps, lanPort: actualPort })
       }
     } else {
-      loadInWindow(`http://127.0.0.1:${port}/`)
+      // 0.2+ 必须用带 token 的入口 URL：直接开 `/` 会 401
+      loadInWindow(localEntryForWindows() || `http://127.0.0.1:${port}/`)
     }
   } else {
     sendStatus({ state: 'ready', message: '就绪', url: `http://127.0.0.1:${port}/`, mode: 'local' })
-    loadInWindow(`http://127.0.0.1:${port}/`)
+    loadInWindow(localEntryForWindows() || `http://127.0.0.1:${port}/`)
   }
   sendMiniUrl()
   return true
@@ -1692,6 +1859,10 @@ function createWindow() {
       + ':is(a,button,input,textarea,select,label,summary,[role="button"],'
       + '[role="link"],[role="menuitem"],[role="tab"],[contenteditable="true"],.no-drag)'
       + '{-webkit-app-region:no-drag}'
+      // 类名是 dsh 侧混淆名（0.1.1 与 0.2.3 恰好同为 .hHd-Xa_*，不保证跨版本稳定），
+      // 再补一条 data-slot 结构选择器兜底：sidebar 的首个子元素就是品牌/会话根。
+      + '[data-slot="sidebar"] > :first-child{padding-top:36px !important}'
+      + '[data-slot="sidebar"] > :first-child[class*="_collapsed"]{padding-top:44px !important}'
       + '.hHd-Xa_root{padding-top:36px !important}'
       + '.hHd-Xa_root.hHd-Xa_collapsed{padding-top:44px !important}'
     )
@@ -1962,7 +2133,8 @@ function openBrowserUrl() {
     const first = lanAccessUrls().split('\n')[0]
     if (first) openExternalSafe(first)
   } else if (serverPort) {
-    openExternalSafe(`http://127.0.0.1:${serverPort}/`)
+    // 用带 token 的入口 URL：外部浏览器同样要先换 cookie，否则 401
+    openExternalSafe(localEntryForWindows() || `http://127.0.0.1:${serverPort}/`)
   }
 }
 
@@ -2248,7 +2420,9 @@ function currentWebUrl() {
   if (config.mode === 'remote') {
     return remoteUrl()
   }
-  return serverPort ? `http://127.0.0.1:${serverPort}/` : null
+  // 迷你窗是独立 partition（persist:mini），它自己的 session 还没换过 cookie：
+  // 用带 token 的入口 URL 让它走一次 303 换 cookie，之后同源资源才不 401。
+  return localEntryForWindows()
 }
 
 // 从设置页「取消/返回」回到主界面（当前模式的 harness / 远程页面），避免停留在启动转圈页

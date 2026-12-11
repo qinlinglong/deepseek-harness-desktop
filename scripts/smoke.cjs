@@ -17,9 +17,10 @@ function check(name, cond, detail = '') {
   console.log(`${cond ? '✓' : '✗'} ${name}${detail ? '  → ' + detail : ''}`)
 }
 
-// 与 main.js 的 MINI_CSS 保持一致（防止单独改一处造成迷你窗布局回归）
+// 与 main.js 的 MINI_CSS 保持一致（staticChecks 会逐字比对，防止单独改一处）
 const MINI_CSS = `
 [data-slot="sidebar"] { display: none !important; }
+[data-slot="rightbar"] { display: none !important; }
 [data-slot="details"] { display: none !important; }
 [class$="_frame"] { grid-template-columns: 0px 1fr 0px !important; }
 `
@@ -38,13 +39,18 @@ function staticChecks() {
   }
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'))
   const dshVer = pkg.dependencies && pkg.dependencies['@deepseek-ai/dsh']
-  check('dsh 依赖版本 rc.2', dshVer === '0.1.1-rc.2', dshVer)
   let installedVer = null
   try { installedVer = require(path.join(ROOT, 'node_modules/@deepseek-ai/dsh/package.json')).version } catch (_) {}
-  check('node_modules dsh 已装 rc.2', installedVer === '0.1.1-rc.2', installedVer)
+  // 版本断言不再钉死某个 rc：只要求声明合法且与已装版本一致（升级时只看是否装对）
+  check('dsh 依赖版本声明合法', /^\d+\.\d+\.\d+(-[\w.]+)?$/.test(String(dshVer || '')), String(dshVer))
+  check('node_modules dsh 与声明一致', !!installedVer && installedVer === dshVer, `${installedVer} vs ${dshVer}`)
   const mainSrc = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8')
   check('MINI_CSS 含压平 frame 左侧空白列规则', mainSrc.includes('[class$="_frame"]') && /grid-template-columns:\s*0px/.test(mainSrc))
-  check('MINI_CSS 使用 data-slot 语义', mainSrc.includes('[data-slot="sidebar"]') && mainSrc.includes('[data-slot="details"]'))
+  check('MINI_CSS 使用 data-slot 语义（sidebar + rightbar/details 兼容）',
+    mainSrc.includes('[data-slot="sidebar"]') && mainSrc.includes('[data-slot="rightbar"]') && mainSrc.includes('[data-slot="details"]'))
+  // 冒烟脚本里的 MINI_CSS 必须与 main.js 完全一致，否则测的不是真实注入规则
+  const mainMini = (mainSrc.match(/const MINI_CSS = `([\s\S]*?)`/) || [])[1]
+  check('smoke 的 MINI_CSS 与 main.js 一致', !!mainMini && mainMini.trim() === MINI_CSS.trim())
   check('spawn 注入 --no-open（启动不自动开网页）', /\x27--no-open\x27/.test(mainSrc))
   check('spawnServer 注入 runtime/bin 垫片 PATH（dsh 网页卸载插件不再报 pnpm not found）',
     mainSrc.includes('runtimeBinDir()') && /spawnServer[\s\S]*?PATH: runtimeBinDir\(\)/.test(mainSrc) && mainSrc.includes('DSH_DESKTOP_NODE_EXECUTABLE'))
@@ -139,7 +145,8 @@ function marketChecks() {
     check('通用扩展字段(meta+numeric/boolean)', list.every((p) => typeof (p.meta && p.meta.score) === 'number') && list.every((p) => typeof (p.meta && p.meta.stars) === 'number') && list.every((p) => typeof (p.meta && p.meta.needsConfig) === 'boolean'))
     check('内置源声明默认排序 defaultSort', market.DEFAULT_MARKET_SOURCES[0].defaultSort && market.DEFAULT_MARKET_SOURCES[0].defaultSort.field === 'score')
   } else {
-    check('dsh.market 样本存在', false, '缺少 /tmp/mkt/plugins.json')
+    // 样本文件是本地夹具（非仓库内容）：缺失只跳过解析断言，不算回归
+    check('dsh.market 样本缺失，跳过 JSON 解析断言', true, 'skip: /tmp/mkt/plugins.json')
   }
   // awesome HTML data-cmd
   const awFile = path.join(samplesDir, 'awesome.html')
@@ -148,7 +155,7 @@ function marketChecks() {
     check('awesome 解析 > 0 个插件', list.length > 0, 'count=' + list.length)
     check('awesome 提取安装包规格', list.some((p) => p.pkg && p.pkg.length > 0))
   } else {
-    check('awesome 样本存在', false, '缺少 /tmp/mkt/awesome.html')
+    check('awesome 样本缺失，跳过 HTML 解析断言', true, 'skip: /tmp/mkt/awesome.html')
   }
 }
 
@@ -196,9 +203,12 @@ async function runtimeSelfContainedCheck() {
   }
   try { fs.rmSync(fakeProject, { recursive: true, force: true }) } catch (_) {}
   // dsh 插件列表走 runtime 垫片 + 登录环境基底（process.env），应无 pnpm not found
-  const env = market.pnpmEnv(path.join(runtimeDir, 'bin'), process.env.HOME, 'https://registry.npmmirror.com', process.env)
+  // 用隔离 HOME：插件列表会在 $DSH_HOME/profiles/web 下初始化/读取 profile，
+  // 不能落到真实 ~/.dsh（受限沙箱 EPERM，且会污染用户数据）
+  const pluginHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-smoke-plugin-'))
+  const env = market.pnpmEnv(path.join(runtimeDir, 'bin'), pluginHome, 'https://registry.npmmirror.com', process.env)
   const binPath = path.join(ROOT, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
-  const r2 = await market.runDshPlugin(binPath, process.env.HOME, ['ls'], env)
+  const r2 = await market.runDshPlugin(binPath, pluginHome, ['ls'], { ...env, DSH_HOME: pluginHome })
   const bad = /pnpm not found|Cannot find module .*node_modules\/pnpm|ERR_PNPM_UNEXPECTED_STORE/.test(r2.log || '')
   check('自包含 pnpm 可运行（无需系统 pnpm/node）', !bad, bad ? (r2.log || '').split('\n')[0] : 'exit=' + r2.code)
 }
@@ -211,22 +221,35 @@ function findFreePort() {
     s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)) })
   })
 }
-function fetchUrl(url, timeout = 8000) {
+function fetchUrl(url, timeout = 8000, headers = null) {
   return new Promise((resolve) => {
-    const req = http.get(url, { timeout }, (res) => {
+    const req = http.get(url, { timeout, headers: headers || {} }, (res) => {
       let b = ''
       res.on('data', (d) => (b += d))
-      res.on('end', () => resolve({ status: res.statusCode, body: b }))
+      res.on('end', () => resolve({ status: res.statusCode, body: b, headers: res.headers }))
     })
-    req.on('error', () => resolve({ status: 0, body: '' }))
-    req.on('timeout', () => { req.destroy(); resolve({ status: 0, body: '' }) })
+    req.on('error', () => resolve({ status: 0, body: '', headers: {} }))
+    req.on('timeout', () => { req.destroy(); resolve({ status: 0, body: '', headers: {} }) })
   })
 }
+
+// dsh 0.2+ 的入口换 cookie：GET 带 token 的 URL → 303 + set-cookie: dsh-auth-*。
+// 返回可直接用于后续请求的 Cookie 头（取不到则返回空串 = 0.1.x 无 token 行为）。
+async function exchangeEntryCookie() {
+  if (!dshEntryUrl) return ''
+  const r = await fetchUrl(dshEntryUrl)
+  const list = (r.headers && r.headers['set-cookie']) || []
+  const hit = list.map(String).find((c) => /^\s*dsh-auth-[^=]+=/.test(c))
+  return hit ? hit.split(';')[0].trim() : ''
+}
+
 async function ping(port, tries = 60) {
   for (let i = 0; i < tries; i++) {
-    const r = await fetchUrl(`http://127.0.0.1:${port}/`)
+    // 0.2+ 未换 cookie 时 `/` 恒为 401：先换 cookie 再取页面
+    const cookie = await exchangeEntryCookie()
+    const r = await fetchUrl(`http://127.0.0.1:${port}/`, 8000, cookie ? { cookie } : null)
     if (r.status === 200) return r
-    await new Promise((r) => setTimeout(r, 500))
+    await new Promise((r2) => setTimeout(r2, 500))
   }
   return null
 }
@@ -234,16 +257,30 @@ async function ping(port, tries = 60) {
 let dshProc = null
 let dshPort = 0
 let dshHome = ''
+let dshEntryUrl = '' // dsh 0.2+ 的 launch token 入口 URL（0.1.x 为空）
 async function startDsh() {
   dshPort = await findFreePort()
   dshHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-smoke-home-'))
   const bin = path.join(ROOT, 'node_modules/@deepseek-ai/dsh/lib/bin.js')
   const args = Object.keys(process.env).includes('ELECTRON_RUN_AS_NODE') ? [bin] : []
+  dshEntryUrl = ''
   dshProc = spawn(process.execPath, [...args, '--expose-internals', bin, 'web', '--host', '127.0.0.1', '--port', String(dshPort), '--trusted-host', '127.0.0.1', '--no-open'], {
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', HOME: dshHome, USERPROFILE: dshHome },
+    // DSH_HOME 必须显式指向隔离目录：调用方（如 DSH 会话）可能已导出 DSH_HOME=~/.dsh，
+    // 那样会把测试 profile 写进真实 home（只读沙箱下直接 EPERM）
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', HOME: dshHome, USERPROFILE: dshHome, DSH_HOME: dshHome },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
-  dshProc.stdout.on('data', () => {})
+  // 0.2 起 `/` 未换 cookie 返回 401：必须从 `dsh web:` 行拿带 token 的入口 URL
+  let buf = ''
+  dshProc.stdout.on('data', (d) => {
+    buf += d.toString()
+    const lines = buf.split(/\r?\n/)
+    buf = lines.pop() || ''
+    for (const line of lines) {
+      const m = line.match(/dsh web:\s*(https?:\/\/\S+)/)
+      if (m) dshEntryUrl = m[1]
+    }
+  })
   dshProc.stderr.on('data', () => {})
   return ping(dshPort)
 }
@@ -258,12 +295,12 @@ async function stopDsh() {
 // ---------- 服务/CLI 检查 ----------
 async function serverChecks() {
   const r = await startDsh()
-  check('dsh rc.2 web 服务启动 HTTP 200', !!r && r.status === 200)
+  check(`dsh ${require(path.join(ROOT, 'node_modules/@deepseek-ai/dsh/package.json')).version} web 服务启动 HTTP 200（含 launch token 换 cookie）`, !!r && r.status === 200, r ? '' : '未拿到 200')
   if (r) check('首页为 SPA 骨架 (#root)', r.body.includes('id="root"'), `len=${r.body.length}`)
   // CLI 帮助
   const bin = path.join(ROOT, 'node_modules/@deepseek-ai/dsh/lib/bin.js')
   try {
-    const out = execFileSync(process.execPath, [bin, 'web', '--help'], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', HOME: dshHome }, encoding: 'utf8', timeout: 30000 })
+    const out = execFileSync(process.execPath, [bin, 'web', '--help'], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', HOME: dshHome, DSH_HOME: dshHome }, encoding: 'utf8', timeout: 30000 })
     check('dsh web --help 正常输出', out.length > 0, String(out).split('\n')[0] || '')
     check('CLI 支持 --port/--trusted-host', /--port/.test(out) && /trusted-host/.test(out))
   } catch (e) {
@@ -276,15 +313,18 @@ async function serverChecks() {
 async function domChecks() {
   const win = new BrowserWindow({ show: false, width: 1000, height: 720 })
   try {
-    await win.loadURL(`http://127.0.0.1:${dshPort}/`)
+    // 带 token 的入口 URL：0.2+ 直接开 `/` 会 401，窗口会停在错误页
+    await win.loadURL(dshEntryUrl || `http://127.0.0.1:${dshPort}/`)
     await new Promise((r) => setTimeout(r, 9000))
     const info = await win.webContents.executeJavaScript(`(() => {
       const disp = (sel) => { const el = document.querySelector(sel); return el ? getComputedStyle(el).display : null }
       return {
         sidebarBefore: disp('[data-slot="sidebar"]'),
-        detailsBefore: disp('[data-slot="details"]'),
+        // 0.2.x 的右侧栏 slot 由 details 改为 rightbar；两者都探测以兼容 0.1.x
+        detailsBefore: disp('[data-slot="rightbar"]') || disp('[data-slot="details"]'),
         hasNewSession: !!document.querySelector('button[aria-label="新建会话"]'),
-        hasConversation: !!document.querySelector('[data-slot="conversation"]'),
+        // 0.2.x 对话区 slot 命名空间化（main.conversation / conversation.header）
+        hasConversation: !!document.querySelector('[data-slot="main.conversation"], [data-slot="conversation.header"], [data-slot="conversation"]'),
         hasComposer: !!document.querySelector('[data-slot="conversation.composer"], textarea'),
       }
     })()`)
@@ -295,10 +335,10 @@ async function domChecks() {
     await new Promise((r) => setTimeout(r, 500))
     const after = await win.webContents.executeJavaScript(`(() => ({
       sidebarAfter: (() => { const el = document.querySelector('[data-slot="sidebar"]'); return el ? getComputedStyle(el).display : null })(),
-      detailsAfter: (() => { const el = document.querySelector('[data-slot="details"]'); return el ? getComputedStyle(el).display : null })(),
+      rightbarAfter: (() => { const el = document.querySelector('[data-slot="rightbar"], [data-slot="details"]'); return el ? getComputedStyle(el).display : null })(),
     }))()`)
     check('MINI_CSS 注入后侧栏隐藏', after.sidebarAfter === 'none', after.sidebarAfter)
-    check('MINI_CSS 注入后详情隐藏', after.detailsAfter === 'none', after.detailsAfter)
+    check('MINI_CSS 注入后右栏隐藏（0.2 rightbar / 0.1 details）', after.rightbarAfter === 'none', after.rightbarAfter)
     const frameCols = await win.webContents.executeJavaScript(`(() => {
       const f = document.querySelector('[class$="_frame"]')
       if (!f) return null

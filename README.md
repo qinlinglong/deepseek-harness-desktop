@@ -144,13 +144,23 @@ npm start            # dev mode
 npm run smoke        # smoke tests (static checks + server boot + DOM render)
 ```
 
-> ⚠ Maintainer note: `@deepseek-ai/*` **peerDependencies** are not auto-bundled by electron-builder.
-> They must be declared explicitly in the root `package.json` `dependencies` (see `cordis-plugin-group`,
-> `dsh-fs`, `dsh-shell`, `dsh-subprocess`, etc.). After upgrading `@deepseek-ai/dsh`, if the packaged
-> build fails with `ERR_MODULE_NOT_FOUND`, add the missing peer deps as in the dev environment.
-> Currently bundled **`@deepseek-ai/dsh@0.1.1-rc.2`** (and all `dsh-*` sub-packages at the same
-> version, aligned with upstream master). After upgrading harness, note web UI structure changes: `scripts/dump-dom.js` and the
-> `MINI_CSS` in `main.js` follow the latest `data-slot` semantics (`sidebar` / `details`).
+> ⚠ Maintainer note (0.2.x): `@deepseek-ai/dsh` now ships every sub-package in its own
+> `dependencies` (**no peerDependencies**), so the root `package.json` only needs
+> `@deepseek-ai/dsh`; the 18 legacy `dsh-*` declarations were removed with the upgrade.
+> Currently bundled **`@deepseek-ai/dsh@0.2.3-alpha.4`** (upstream master HEAD) with Electron
+> pinned to **44.7.0** — `node-addon-require-builtin@0.1.10` validates an Electron+V8 fingerprint
+> allowlist and 43.4.0 is not in it (`Unsupported/no-context` at boot).
+>
+> Three shell adaptations for 0.2.x:
+> 1. **Entry URL carries a launch token** — `dsh web: http://127.0.0.1:PORT/?token=…`; a bare `/`
+>    returns 401. `main.js` parses that line from stdout and uses it (main window, mini window,
+>    external browser) to exchange the `dsh-auth-*` signed cookie.
+> 2. **LAN proxy must inject the upstream cookie** — LAN clients only hold the proxy's
+>    `dsh_session`; `main.js` exchanges the token once and injects `dsh-auth-*` into every proxied
+>    request (including WebSocket upgrades), stripping the upstream cookie from responses.
+> 3. **Web UI slots** — the left rail is still `data-slot="sidebar"`, while the right rail moved
+>    from `details` to `rightbar`; `MINI_CSS` covers both, and `scripts/dump-dom.js` re-captures
+>    slots for the current version.
 
 ## Packaging
 

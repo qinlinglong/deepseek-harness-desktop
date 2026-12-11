@@ -144,13 +144,20 @@ npm start            # 开发模式启动
 npm run smoke        # 冒烟测试（静态检查 + 服务启动 + DOM 渲染）
 ```
 
-> ⚠ 维护提示：`@deepseek-ai/*` 的 **peerDependencies** 不会被 electron-builder 自动打包，
-> 必须显式声明在根 `package.json` 的 `dependencies` 中（见 `cordis-plugin-group`、`dsh-fs`、
-> `dsh-shell`、`dsh-subprocess` 等）。升级 `@deepseek-ai/dsh` 后若打包版启动报
-> `ERR_MODULE_NOT_FOUND`，对照 dev 环境补齐缺失的 peer 依赖即可。
-> 当前内置 **`@deepseek-ai/dsh@0.1.1-rc.2`**（及全部 `dsh-*` 子包同版本，对齐上游 master）。升级 harness
-> 后注意 web UI 结构变化：`scripts/dump-dom.js` 与 `main.js` 的 `MINI_CSS` 均按最新的
-> `data-slot` 语义（`sidebar` / `details`）适配。
+> ⚠ 维护提示（0.2.x 起）：`@deepseek-ai/dsh` 已把全部子包放进自身 `dependencies`（**不再有
+> peerDependencies**），因此根 `package.json` 只需声明 `@deepseek-ai/dsh` 一个包；旧的 18 个
+> `dsh-*` 显式声明已随升级删除。若仍遇到 `ERR_MODULE_NOT_FOUND`，再按缺失模块补声明。
+> 当前内置 **`@deepseek-ai/dsh@0.2.3-alpha.4`**（对齐上游 master HEAD），Electron 固定为
+> **44.7.0**——`node-addon-require-builtin@0.1.10` 按 Electron+V8 指纹白名单校验，43.4.0 不在
+> 名单内（会直接 `Unsupported/no-context` 启动失败）。
+>
+> 0.2.x 的三个壳侧适配点：
+> 1. **入口要带 launch token**：`dsh web: http://127.0.0.1:PORT/?token=…`；直接开 `/` 返回 401。
+>    `main.js` 从 stdout 解析该行，主窗/迷你窗/外部浏览器都用它换 `dsh-auth-*` 签名 cookie。
+> 2. **局域网反代要注入上游 cookie**：LAN 用户只有本代理的 `dsh_session`，`main.js` 会先用
+>    token 换一份 `dsh-auth-*` 注入到每个代理请求（含 WebSocket），并剥掉上游下发的同名 cookie。
+> 3. **Web UI 结构**：左栏 `data-slot="sidebar"` 不变，右栏由 `details` 改为 `rightbar`；
+>    `MINI_CSS` 同时覆盖两者，`scripts/dump-dom.js` 可用于按当前版本重新抓 `data-slot`。
 
 ## 打包
 

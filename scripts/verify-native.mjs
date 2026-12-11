@@ -151,6 +151,40 @@ function checkRuntime(resourcesDir) {
   return problems
 }
 
+// 版本对齐：平台原生包必须与对应 JS 包同版本。
+// 踩过的坑（0.2.x 升级）：sharp 已是 0.35.5，但根 package.json 仍钉着
+// @img/sharp-darwin-x64@0.35.4 / libvips 1.3.3 —— 二进制存在却版本不匹配，
+// 只有在 Intel 机器上真跑才会暴露，verify 必须提前拦住。
+function pkgJsonAt(base, name) {
+  try {
+    return JSON.parse(readFileSync(join(base, name, 'package.json'), 'utf8'))
+  } catch {
+    return null
+  }
+}
+function checkVersionAlignment(resourcesDir, k) {
+  const base = join(resourcesDir, 'app.asar.unpacked', 'node_modules')
+  const problems = []
+  const sharp = pkgJsonAt(base, 'sharp')
+  const sharpPlat = pkgJsonAt(base, `@img/sharp-${k}`)
+  if (sharp && sharpPlat && sharp.version !== sharpPlat.version) {
+    problems.push(`sharp ${sharp.version} 与 @img/sharp-${k} ${sharpPlat.version} 版本不一致`)
+  }
+  const expectLibvips = sharp && sharp.optionalDependencies
+    ? sharp.optionalDependencies[`@img/sharp-libvips-${k}`]
+    : null
+  const libvips = pkgJsonAt(base, `@img/sharp-libvips-${k}`)
+  if (expectLibvips && libvips && libvips.version !== expectLibvips) {
+    problems.push(`@img/sharp-libvips-${k} ${libvips.version} 与 sharp 期望 ${expectLibvips} 不一致`)
+  }
+  const rab = pkgJsonAt(base, 'node-addon-require-builtin')
+  const rabPlat = pkgJsonAt(base, `node-addon-require-builtin-${k}`)
+  if (rab && rabPlat && rab.version !== rabPlat.version) {
+    problems.push(`node-addon-require-builtin ${rab.version} 与平台包 ${rabPlat.version} 版本不一致`)
+  }
+  return problems
+}
+
 let ok = true
 for (const entry of resourcesDirs) {
   const dir = entry.dir
@@ -163,6 +197,15 @@ for (const entry of resourcesDirs) {
       console.log(`  ✓ ${name}: ...${hit.split(/node_modules[\\/]/).pop()}`)
     } else {
       console.error(`  ✖ ${name}: MISSING native binary for ${key}`)
+      ok = false
+    }
+  }
+  const alignProblems = checkVersionAlignment(dir, key)
+  if (alignProblems.length === 0) {
+    console.log('  ✓ 原生包版本对齐（sharp/libvips/require-builtin 与 JS 包同版本）')
+  } else {
+    for (const p of alignProblems) {
+      console.error(`  ✖ 版本不一致: ${p}`)
       ok = false
     }
   }

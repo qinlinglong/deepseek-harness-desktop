@@ -1,0 +1,67 @@
+# dsh-desktop 升级官方最新代码（0.1.1-rc.2 → 0.2.3-alpha.4）
+
+## 背景与结论（2026-12-11）
+
+| 项 | 结论 |
+| --- | --- |
+| mac 打包版是否可用 | **可用**。现有 `release/DeepSeek Harness-0.1.4-arm64.dmg`（2026-10-09）在本机 arm64 上经 `open` 启动成功，日志：`spawn dsh 0.1.1-rc.2` → `server ready` → `mini window warmup ready` |
+| 用户确认 | 「能打开没问题，同步下官方仓库的代码」 |
+| 官方分支口径 | upstream = `deepseek-ai/deepseek-harness`（官方 monorepo，master = `da0d984`，版本 0.2.3-alpha.4，含 `apps/desktop` TS 实现）。与本仓库无共同历史，**不做字面 git merge**；按用户选择：升级内置 `@deepseek-ai/dsh` 到官方最新并对齐壳代码 |
+
+## npm 版本事实
+
+| 通道 | 版本 |
+| --- | --- |
+| `@deepseek-ai/dsh` dist-tag `latest` | 0.2.2-rc.5（与 /Applications 已装官方 app 一致） |
+| `@deepseek-ai/dsh` dist-tag `alpha` | 0.2.3-alpha.4（= upstream master HEAD） |
+| 当前仓库内置 | 0.1.1-rc.2 |
+
+## 计划
+
+1. 提交工作区既有 runtime 目录化改动，作为升级基线
+2. package.json 依赖全部对齐 0.2.3-alpha.4（含 18 个显式 @deepseek-ai/dsh-* peer 声明）
+3. `npm install --force`（cache 改到仓库内，规避 ~/.npm 沙箱 EPERM）
+4. 重建 runtime，跑 smoke / 打包 arm64 dir
+5. 启动打包产物验证：dsh 版本、server ready、主窗加载
+6. 适配 0.2.x 变化（CLI 参数、Web UI data-slot、profile 兼容）
+7. 更新 README、提交
+
+## 进度
+
+- [x] 排查 mac 打包版现状（可启动）
+- [x] 确认官方分支口径与目标版本
+
+## 关键发现（实测）
+
+| 现象 | 根因 | 处置 |
+| --- | --- | --- |
+| `dsh web` 启动即失败 `Unsupported/no-context` | `node-addon-require-builtin@0.1.10` 按 Electron+V8 指纹白名单校验，只认 43.0.0 / 44.0.0 / 44.7.0 / 44.11.5 / 45.0.0-alpha.6；仓库原 Electron 43.4.0 不在名单 | Electron 升到 **44.7.0**（与官方 /Applications 0.2.2-rc.5 一致），Electron 包内 Node 24.21.0 |
+| 直接 `GET /` 返回 **401** | 0.2.x 起 web 根路径要 launch token 换 `dsh-auth-*` 签名 cookie；启动行变为 `dsh web: http://127.0.0.1:PORT/?token=…` | main.js 解析 stdout 该行，主窗/迷你窗/外部浏览器都先走 token URL；LAN 反代注入上游 cookie 并剥掉上游 set-cookie |
+| 旧 0.1.1 profile 直接启动 | dsh 0.2.x 自带插件版本门闸：`dsh-claude-move@0.3.0` 因要求 `<0.2.0` 被 skip 并打印豁免命令，服务仍正常起 | 暂不自动放宽；用户需要时用插件管理器的 allow-version |
+| Web UI 右栏 | `data-slot="details"` → `data-slot="rightbar"`（sidebar 不变，frame 仍是 `*_frame` grid） | MINI_CSS 同时覆盖 rightbar/details |
+| 侧栏红绿灯避让 | 0.2.3 侧栏仍是 `.hHd-Xa_root`（与 0.1.1 同哈希），但不可跨版本依赖 | 增加 `[data-slot="sidebar"] > :first-child` 结构选择器兜底 |
+| 冒烟脚本 | 硬编码 rc.2 版本断言；spawn 未隔离 `DSH_HOME`（继承会话的 ~/.dsh 只读失败）；`/tmp/mkt` 夹具缺失算失败 | 断言改“声明合法且与已装一致”；显式 `DSH_HOME` 隔离；夹具缺失降级为跳过 |
+
+## 变更文件
+
+- `package.json`：version 0.1.4 → **0.2.0**；`@deepseek-ai/dsh` → 0.2.3-alpha.4；删除 18 个已由 dsh 自身 dependencies 传递的旧 `dsh-*` 声明；`cordis-plugin-group` → 1.2.0-alpha.3；`node-addon-require-builtin-*` → 0.1.10（补 arm64）；electron → 44.7.0
+- `main.js`：launch token 入口 URL 解析与使用、日志脱敏 token、LAN 代理上游 cookie 注入/剥离、MINI_CSS/红绿灯 CSS 适配 0.2.x
+- `scripts/smoke.cjs`：token 换 cookie 的 fetch、DSH_HOME 隔离、rightbar slot、版本断言
+- `README.md` / `README.zh-CN.md`：0.2.x 维护提示与 Electron 版本约束
+
+## 验证证据（2026-12-11）
+
+| 层次 | 证据 | 结果 |
+| --- | --- | --- |
+| L1 冒烟 | `electron --no-sandbox scripts/smoke.cjs` | **76/76 通过**（含 dsh 0.2.3 服务 200、SPA 骨架、sidebar/rightbar slot、MINI_CSS 压平、runtime digest、pnpm 垫片） |
+| L1 原生模块 | `node scripts/verify-native.mjs`（arm64 目录） | **全部存在**：sharp/koffi/node-pty/require-builtin + runtime 齐全 + 版本对齐 |
+| L1 打包 | `electron-builder --mac --arm64 --x64` | dmg/zip 均产出（见 release/） |
+| L2 打包产物启动 | 启动 `release/mac-arm64/...app`（真实 ~/.dsh profile + lan 模式） | 日志：`dsh web: …?token=***` → `入口 URL 已就绪` → `server ready` → `LAN 代理已获取上游 dsh-auth cookie` → `窗口 chrome 注入（sidebar=36px）` → `mini window warmup ready`；LLM 模型列表成功拉取 |
+| L3 LAN 业务链路 | 隔离实例（userData=/tmp/dsh-lan-test、lanPort=3099、密码 test123）+ curl | 未登录 GET `/` → 登录页 200；`POST /_auth/login` → 302 + `dsh_session`；带会话 GET `/` → **200 + 96KB SPA（`id="root"` ×2）**；上游直连 `GET :56086/` → **401**；代理响应**无 `dsh-auth-*` set-cookie 泄漏** |
+
+结论：主窗（token→cookie）、迷你窗（独立 partition 再走 token）、局域网反代（注入上游 cookie 且不外泄）三条链路均实测通过。
+
+## 需要确认（非阻塞）
+
+1. 旧插件 `dsh-claude-move@0.3.0` 在 0.2.3 下被官方门闸跳过（要求 `@deepseek-ai/dsh-tools <0.2.0`）。当前策略是不自动放宽版本限制；如果你要保留该插件，需要在插件管理器里对它做 `allow-version` 精确豁免，或等插件作者发兼容版本。
+2. 版本号按语义升级为 `0.2.0`（内置 dsh 0.2.x）。若希望沿用 `0.1.5` 的补丁号口径，改回即可。
