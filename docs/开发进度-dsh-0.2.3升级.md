@@ -81,3 +81,14 @@
 | `release/DeepSeek Harness-0.2.0-arm64.dmg` | arm64 | 挂载后主二进制 arm64；启动实测通过（dsh 0.2.3-alpha.4） |
 | `release/DeepSeek Harness-0.2.0-arm64-mac.zip` | arm64 | 主二进制 arm64 |
 | `release/DeepSeek Harness-0.2.0.dmg` / `-mac.zip` | x64 | 用 x64 Electron dist 重新打包后校验主二进制 x86_64 + verify-native darwin-x64 |
+
+## 推送与合并远端（2026-12-11 17:30）
+
+| 步骤 | 结果 |
+| --- | --- |
+| 推送升级分支 | `feat/dsh-0.2.3-alpha.4`（a8860d0/0599206/f264c01）已推送 |
+| 合并 origin/main | 远端 2 个提交（`6779877` Windows 本地服务启动修复、`34b305a` CI 沙箱修复）合并进 main，4 处冲突手工解决（package.json 取 0.2.0、lock 取本地后 install 复核、market.js 保留 runtime 垫片、smoke 保留 0.2.x 断言 + 适配 build-runtime 的 .cmd 断言） |
+| 合并验证 | smoke **81/81 通过**；隔离实例 LAN 链路实测：登录 302 → 带会话 `GET /` 200 + SPA，上游直连 401，响应无 `dsh-auth-*` 泄漏 |
+| 推送 main | `34b305a..c66ce9c`，本地与远端 main 已同步（0 ahead / 0 behind） |
+
+> 保留的远端修复：LAN 反代 `selfHandleResponse` 统一转发（修复重复写响应导致的 HPE_CLOSED_CONNECTION）、HTML 注入 32MB 上限、CI Linux 无沙箱冒烟、市场夹具入仓。
