@@ -65,3 +65,19 @@
 
 1. 旧插件 `dsh-claude-move@0.3.0` 在 0.2.3 下被官方门闸跳过（要求 `@deepseek-ai/dsh-tools <0.2.0`）。当前策略是不自动放宽版本限制；如果你要保留该插件，需要在插件管理器里对它做 `allow-version` 精确豁免，或等插件作者发兼容版本。
 2. 版本号按语义升级为 `0.2.0`（内置 dsh 0.2.x）。若希望沿用 `0.1.5` 的补丁号口径，改回即可。
+
+## 打包踩坑（重要）
+
+| 坑 | 现象 | 处理 |
+| --- | --- | --- |
+| `-c.electronDist=<本地 dist>` 只适合单架构 | 用 arm64 的 `node_modules/electron/dist` 同时打 arm64+x64 时，**x64 包的 `Contents/MacOS/DeepSeek Harness` 仍是 arm64**（electron-builder 直接复制同一份 Electron，不会按 arch 重新取），Intel 机器上直接跑不起来 | 双架构打包不要用 electronDist 走同一份 dist；让 electron-builder 自己下载对应 arch 的 Electron（CI 即如此），或为 x64 单独准备 x64 dist 再打包 |
+| DMG 生成需要 hdiutil | 沙箱下 `hdiutil create` 报「操作不被允许」 | 放开权限后正常；CI/本机正常环境无此问题 |
+| 版本对齐 | 根 package.json 曾钉 `@img/sharp-darwin-x64@0.35.4`，而 sharp 核心已是 0.35.5 | 对齐到 0.35.5 / libvips 1.3.4，并在 `verify-native.mjs` 增加版本一致性断言 |
+
+## 最终产物（本机 arm64 主机制作）
+
+| 文件 | 架构 | 验证 |
+| --- | --- | --- |
+| `release/DeepSeek Harness-0.2.0-arm64.dmg` | arm64 | 挂载后主二进制 arm64；启动实测通过（dsh 0.2.3-alpha.4） |
+| `release/DeepSeek Harness-0.2.0-arm64-mac.zip` | arm64 | 主二进制 arm64 |
+| `release/DeepSeek Harness-0.2.0.dmg` / `-mac.zip` | x64 | 用 x64 Electron dist 重新打包后校验主二进制 x86_64 + verify-native darwin-x64 |
