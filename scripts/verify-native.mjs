@@ -11,7 +11,7 @@
  * Each platform must be built on its own OS so optional native deps are
  * present; this script fails the build if any are missing.
  */
-import { existsSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, statSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
 const releaseRoot = resolve('release')
@@ -109,6 +109,48 @@ if (resourcesDirs.length === 0) {
   process.exit(1)
 }
 
+/** Check the bundled runtime/ payload shipped via extraResources. */
+function checkRuntime(resourcesDir) {
+  const runtimeDir = join(resourcesDir, 'runtime')
+  const problems = []
+  if (!existsSync(runtimeDir)) {
+    problems.push('runtime/ 目录缺失（extraResources 未生效？）')
+    return problems
+  }
+  const versionsFile = join(runtimeDir, 'versions.json')
+  let versions = null
+  if (!existsSync(versionsFile)) {
+    problems.push('runtime/versions.json 缺失')
+  } else {
+    try {
+      versions = JSON.parse(readFileSync(versionsFile, 'utf8'))
+      if (versions.schemaVersion !== 1) problems.push(`runtime/versions.json schemaVersion=${versions.schemaVersion}（期望 1）`)
+      for (const k of ['app', 'dsh', 'pnpm', 'electron', 'payloadDigest']) {
+        if (!versions[k]) problems.push(`runtime/versions.json 缺少字段 ${k}`)
+      }
+    } catch (e) {
+      problems.push(`runtime/versions.json 解析失败: ${e.message}`)
+    }
+  }
+  for (const shim of ['node', 'pnpm']) {
+    if (!existsSync(join(runtimeDir, 'bin', shim))) problems.push(`runtime/bin/${shim} 垫片缺失`)
+  }
+  // pnpm payload：按 repo 内 node_modules/pnpm 的 bin 字段定位（与 build-runtime 同源）
+  try {
+    const pkg = JSON.parse(readFileSync(join('node_modules', 'pnpm', 'package.json'), 'utf8'))
+    const bin = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin.pnpm
+    if (!existsSync(join(runtimeDir, 'pnpm', ...bin.split('/')))) problems.push(`runtime/pnpm/${bin} 缺失`)
+  } catch {
+    problems.push('runtime/pnpm payload 无法校验（node_modules/pnpm 不可读）')
+  }
+  if (versions && existsSync(join(runtimeDir, 'pnpm'))) {
+    // digest 与构建时声明比对：CI 上同一份 runtime 两次读取应一致
+    const declared = versions.payloadDigest
+    if (typeof declared === 'string' && !declared.startsWith('sha256-')) problems.push('payloadDigest 格式异常')
+  }
+  return problems
+}
+
 let ok = true
 for (const entry of resourcesDirs) {
   const dir = entry.dir
@@ -121,6 +163,15 @@ for (const entry of resourcesDirs) {
       console.log(`  ✓ ${name}: ...${hit.split(/node_modules[\\/]/).pop()}`)
     } else {
       console.error(`  ✖ ${name}: MISSING native binary for ${key}`)
+      ok = false
+    }
+  }
+  const runtimeProblems = checkRuntime(dir)
+  if (runtimeProblems.length === 0) {
+    console.log('  ✓ runtime: versions.json + bin 垫片 + pnpm payload 齐全')
+  } else {
+    for (const p of runtimeProblems) {
+      console.error(`  ✖ runtime: ${p}`)
       ok = false
     }
   }

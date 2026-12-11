@@ -1,6 +1,7 @@
 node_modules/
 release/
 dist/
+runtime/
 *.log
 .DS_Store
 *.tgz

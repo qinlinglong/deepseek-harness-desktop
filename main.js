@@ -11,6 +11,7 @@ const {
   dialog,
   globalShortcut,
   safeStorage,
+  nativeTheme,
 } = require('electron')
 const { spawn, spawnSync } = require('node:child_process')
 const net = require('node:net')
@@ -538,63 +539,246 @@ function dshBinPath() {
   return p
 }
 
-// 打包内 pnpm 的 cli 路径（asarUnpack 后落在 app.asar.unpacked/node_modules/pnpm）
+// ---------------- 运行时目录（runtime/，借鉴官方 Resources/runtime） ----------------
+// build-runtime.cjs 生成：runtime/{pnpm/, bin/node|pnpm(.cmd), versions.json}。
+// 打包后由 extraResources 落到 Resources/runtime；dev 下 postinstall/prestart 已生成，
+// 缺失时 ensureRuntimeReady() 现场补建。
 const PKG_REGISTRY = 'https://registry.npmmirror.com'
+function runtimeRoot() {
+  if (app.isPackaged && process.resourcesPath) return path.join(process.resourcesPath, 'runtime')
+  return path.join(__dirname, 'runtime')
+}
+function runtimeBinDir() {
+  return path.join(runtimeRoot(), 'bin')
+}
+function runtimeReady() {
+  const pnpmBin = path.join(runtimeRoot(), 'pnpm')
+  return fs.existsSync(path.join(runtimeBinDir(), 'node')) && fs.existsSync(pnpmBin)
+}
+
+// pnpm cli 路径：首选 runtime/pnpm（脱离 node_modules → 不触发 pnpm re-exec）；
+// runtime 缺失（postinstall 未跑的裸 dev 环境）回退 node_modules/pnpm 并告警。
 function pnpmCliPath() {
-  let dir
-  if (process.resourcesPath && fs.existsSync(path.join(process.resourcesPath, 'app.asar.unpacked'))) {
-    dir = path.join(process.resourcesPath, 'app.asar.unpacked', 'node_modules', 'pnpm')
-  } else {
-    dir = path.join(__dirname, 'node_modules', 'pnpm')
+  const readBin = (dir) => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'))
+    const bin = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin.pnpm
+    return path.join(dir, bin)
   }
-  const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'))
-  const bin = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin.pnpm
-  return path.join(dir, bin)
+  const runtimePnpm = path.join(runtimeRoot(), 'pnpm')
+  if (fs.existsSync(path.join(runtimePnpm, 'package.json'))) return readBin(runtimePnpm)
+  const devPnpm = path.join(__dirname, 'node_modules', 'pnpm')
+  log('main', `runtime/pnpm 缺失，回退 node_modules/pnpm（应执行 npm run build:runtime）`)
+  return readBin(devPnpm)
 }
 
-// 把打包内的 pnpm 复制到 userData 形成“全局”安装。
-// 必须用全局布局：pnpm 一旦发现自己位于某项目的 node_modules 内，会试图 re-exec
-// 该项目本地的 node_modules/pnpm，而干净机器上该路径不存在 → 安装崩溃。
-function ensureGlobalPnpm() {
-  // pnpmCliPath() 返回 node_modules/pnpm/bin/pnpm.cjs
-  // path.dirname 得到 node_modules/pnpm/bin，需要再上一级才是 pnpm 根目录
-  const srcDir = path.dirname(path.dirname(pnpmCliPath()))
-  const root = path.join(app.getPath('userData'), 'pnpm-global', 'node_modules')
-  const dstDir = path.join(root, 'pnpm')
-  const pnpmBin = path.join(dstDir, 'bin', 'pnpm.cjs')
-  const pnpmDist = path.join(dstDir, 'dist', 'pnpm.cjs')
-  const srcVer = JSON.parse(fs.readFileSync(path.join(srcDir, 'package.json'), 'utf8')).version
-  const dstPkg = path.join(dstDir, 'package.json')
-  const dstVer = fs.existsSync(dstPkg) ? JSON.parse(fs.readFileSync(dstPkg, 'utf8')).version : null
-  // 版本不一致时必须重拷：pnpm 主版本升级后 store 布局变化，旧拷贝会让 dsh
-  // 服务进程继续用旧版 pnpm，导致 store 不匹配（ERR_PNPM_UNEXPECTED_STORE）。
-  if (dstVer !== srcVer || !fs.existsSync(pnpmBin) || !fs.existsSync(pnpmDist)) {
-    if (fs.existsSync(dstDir)) fs.rmSync(dstDir, { recursive: true })
-    fs.mkdirSync(root, { recursive: true })
-    fs.cpSync(srcDir, dstDir, { recursive: true })
+// runtime 就绪检查：packaged 缺失 = 安装损坏（记错误日志）；dev 缺失现场补建（幂等）。
+async function ensureRuntimeReady() {
+  if (runtimeReady()) return true
+  if (app.isPackaged) {
+    log('main', `runtime 缺失: ${runtimeRoot()}（安装包不完整，插件安装将不可用）`)
+    return false
   }
-  return pnpmBin
+  try {
+    require('./scripts/build-runtime.cjs')
+    await require('./scripts/build-runtime.cjs').buildRuntime({ quiet: true })
+    log('main', 'runtime 已生成（build-runtime）')
+    return runtimeReady()
+  } catch (e) {
+    log('main', `build-runtime 失败: ${e && e.message}`)
+    return false
+  }
 }
 
-let _shimDir = null
-// 确保 pnpm 垫片已构建（幂等），返回 shim 目录。垫片让 dsh 服务进程/子进程
-// 无需系统 pnpm 即可在 PATH 上找到 pnpm（打包内置的 pnpm 经 ELECTRON_RUN_AS_NODE 运行）。
-function ensurePnpmShims() {
-  if (!_shimDir) {
-    _shimDir = path.join(app.getPath('userData'), 'shims')
-    const pnpmBin = ensureGlobalPnpm()
-    market.buildPnpmShims(_shimDir, process.execPath, pnpmBin)
+// 旧版（≤0.1.4）把 pnpm 拷到 userData/pnpm-global、垫片写 userData/shims。
+// 运行时目录化后两者都不再使用：pnpm 进 runtime（随包校验 digest），垫片进
+// runtime/bin（静态生成）——确认 runtime 就绪后清掉旧拷贝（约 40M）与过期垫片。
+function cleanupLegacyRuntimeCopies() {
+  if (!runtimeReady()) return // runtime 不可用时保留旧拷贝作降级退路
+  const legacy = ['pnpm-global', 'shims']
+  for (const name of legacy) {
+    const dir = path.join(app.getPath('userData'), name)
+    if (!fs.existsSync(dir)) continue
+    try {
+      fs.rmSync(dir, { recursive: true, force: true })
+      log('main', `已清理旧版遗留 ${name}`)
+    } catch (e) {
+      log('main', `清理 ${name} 失败: ${e.message}`)
+    }
   }
-  return _shimDir
 }
 
-function pluginEnv(homeDir) {
-  const shimDir = ensurePnpmShims()
-  return market.pnpmEnv(shimDir, homeDir, PKG_REGISTRY)
+// 启动时异步校验 runtime/pnpm 的 payloadDigest（versions.json 声明），只记日志不阻断。
+async function verifyRuntimePayload() {
+  try {
+    const vf = path.join(runtimeRoot(), 'versions.json')
+    if (!fs.existsSync(vf)) return
+    const meta = JSON.parse(fs.readFileSync(vf, 'utf8'))
+    if (meta.schemaVersion !== 1 || typeof meta.payloadDigest !== 'string') {
+      log('main', `runtime/versions.json 不合法（schemaVersion=${meta.schemaVersion}）`)
+      return
+    }
+    const { hashTree } = require('./scripts/build-runtime.cjs')
+    const digest = await hashTree(path.join(runtimeRoot(), 'pnpm'))
+    if (digest !== meta.payloadDigest) {
+      // pnpm 文件损坏/被改：重跑 build-runtime 即可修复；安装包不应出现
+      log('main', `runtime payloadDigest 不匹配（声明 ${meta.payloadDigest.slice(0, 23)}…，实际 ${digest.slice(0, 23)}…），执行 npm run build:runtime 修复`)
+    } else {
+      log('main', `runtime 校验通过（pnpm ${meta.pnpm}，dsh ${meta.dsh}，${digest.slice(0, 23)}…）`)
+    }
+  } catch (e) {
+    log('main', `verifyRuntimePayload: ${e && e.message}`)
+  }
+}
+
+// ---------------- 登录 shell 环境探测（借鉴官方 readDesktopLoginShellEnvironment） ----------------
+// GUI 启动的 PATH 极简（无 nvm/homebrew 等用户级路径），dsh 服务与插件安装的子进程
+// 因此看不到用户 shell 里的工具链。启动时用用户登录 shell 跑一次 `env -0` dump，
+// 把结果合并进子进程环境（shell 值优先，但跳过会话变量与 DSH_*/ELECTRON_* 前缀）。
+// Windows 跳过（GUI 启动本就继承注册表环境，官方同样处理）。
+const LOGIN_DELIMITER = '_DSH_SHELL_ENV_DELIMITER_'
+const LOGIN_MARKER = Buffer.from('\0' + LOGIN_DELIMITER + '\0')
+const LOGIN_DUMP = `printf '\\0%s\\0' '${LOGIN_DELIMITER}'; command env -0 || exit; printf '\\0%s\\0' '${LOGIN_DELIMITER}'; exit`
+const LOGIN_FALLBACK_SHELLS = ['/bin/zsh', '/bin/bash', '/bin/sh']
+// 防 omz 更新提示/tmux 自启插件卡住非终端读取（官方 PROBE_ENVIRONMENT 同款）
+const LOGIN_PROBE_ENV = { DISABLE_AUTO_UPDATE: 'true', ZSH_TMUX_AUTOSTARTED: 'true', ZSH_TMUX_AUTOSTART: 'false' }
+// 描述探测进程本身的变量，不并入结果（官方 SHELL_SESSION_KEYS 同款）
+const LOGIN_SESSION_KEYS = new Set(['PWD', 'OLDPWD', 'SHLVL', '_', ...Object.keys(LOGIN_PROBE_ENV)])
+// 桌面端自己拥有的变量：不得被 shell 值覆盖
+const LOGIN_OWNED_PREFIXES = ['DSH_', 'ELECTRON_']
+
+function loginShellTimeoutMs() {
+  const raw = Number(process.env.DSH_DESKTOP_LOGIN_SHELL_TIMEOUT_MS)
+  return Number.isInteger(raw) && raw >= 1000 && raw <= 60000 ? raw : 10000
+}
+
+function loginShellCandidates() {
+  let account = null
+  try { account = os.userInfo().shell } catch (_) {}
+  const list = [...new Set([...(account ? [account] : []), ...LOGIN_FALLBACK_SHELLS])]
+  return list.filter((s) => { try { return fs.existsSync(s) } catch (_) { return false } })
+}
+
+// 两个分隔符之间的就是 dump 出的变量（rc 文件的杂散输出丢弃）
+function parseLoginShellOutput(stdout) {
+  const parts = stdout.split('\0')
+  const first = parts.indexOf(LOGIN_DELIMITER)
+  const last = parts.lastIndexOf(LOGIN_DELIMITER)
+  if (first === -1 || first === last) return undefined
+  const variables = {}
+  for (const entry of parts.slice(first + 1, last)) {
+    const separator = entry.indexOf('=')
+    if (separator > 0) variables[entry.slice(0, separator)] = entry.slice(separator + 1)
+  }
+  return variables
+}
+
+// shell 值覆盖继承环境；会话变量与 DSH_*/ELECTRON_* 前缀除外
+function mergeLoginShellEnvironment(base, shell) {
+  const merged = { ...base }
+  for (const [key, value] of Object.entries(shell)) {
+    if (LOGIN_SESSION_KEYS.has(key) || LOGIN_OWNED_PREFIXES.some((p) => key.startsWith(p))) continue
+    merged[key] = value
+  }
+  return merged
+}
+
+function readLoginShell(shell, base, timeoutMs) {
+  return new Promise((resolve) => {
+    let child
+    try {
+      child = spawn(shell, ['-ilc', LOGIN_DUMP], {
+        cwd: os.homedir(),
+        env: { ...base, ...LOGIN_PROBE_ENV },
+        stdio: ['ignore', 'pipe', 'ignore'],
+        detached: true,
+      })
+    } catch (error) {
+      resolve(String(error))
+      return
+    }
+    const chunks = []
+    let tail = Buffer.alloc(0)
+    let markers = 0
+    const output = () => parseLoginShellOutput(Buffer.concat(chunks).toString('utf8')) ?? 'unparsed'
+    const onData = (chunk) => {
+      chunks.push(chunk)
+      const window = Buffer.concat([tail, chunk])
+      for (let i = window.indexOf(LOGIN_MARKER); i !== -1; i = window.indexOf(LOGIN_MARKER, i + LOGIN_MARKER.length)) markers++
+      tail = window.subarray(Math.max(0, window.length - LOGIN_MARKER.length + 1))
+      if (markers >= 2) finish(output()) // 收齐前后分隔符即停，不等 rc 全部退出
+    }
+    const stop = (reason) => {
+      finish(reason)
+      try { process.kill(-child.pid, 'SIGKILL') } catch (_) {}
+    }
+    const timer = setTimeout(() => stop('timeout'), timeoutMs)
+    function finish(result) {
+      clearTimeout(timer)
+      child.stdout.off('data', onData)
+      child.stdout.resume()
+      resolve(result)
+    }
+    child.stdout.on('data', onData)
+    child.on('error', (error) => finish(error.message))
+    child.on('close', (code, signal) => {
+      if (code !== 0) finish(signal ?? `exit ${String(code)}`)
+      else finish(output())
+    })
+  })
+}
+
+// 逐候选尝试，全部失败回退 base（= 现状），永不 reject
+async function readDesktopLoginShellEnvironment(base, timeoutMs) {
+  if (process.platform === 'win32') return { environment: base, failures: [] }
+  const failures = []
+  for (const shell of loginShellCandidates()) {
+    const result = await readLoginShell(shell, base, timeoutMs)
+    if (typeof result !== 'string') return { environment: mergeLoginShellEnvironment(base, result), failures }
+    failures.push({ shell, reason: result })
+  }
+  return { environment: base, failures }
+}
+
+let loginShellEnv = null // 探测完成后的合并环境；null = 未完成/失败 → process.env
+let loginShellPromise = null
+function probeLoginShell() {
+  if (!loginShellPromise) {
+    const timeoutMs = loginShellTimeoutMs()
+    loginShellPromise = readDesktopLoginShellEnvironment(process.env, timeoutMs)
+      .then(({ environment, failures }) => {
+        for (const f of failures) log('main', `登录 shell 探测失败 ${f.shell}: ${f.reason}`)
+        loginShellEnv = environment
+        if (failures.length === 0 && environment !== process.env) {
+          const add = Object.keys(environment).filter((k) => !(k in process.env)).length
+          const changed = Object.keys(environment).filter((k) => k in process.env && environment[k] !== process.env[k]).length
+          log('main', `登录 shell 环境已合并（新增 ${add}，覆盖 ${changed}）`)
+        }
+        return environment
+      })
+      .catch((e) => {
+        log('main', `登录 shell 探测异常: ${e && e.message}`)
+        return process.env
+      })
+  }
+  return loginShellPromise
+}
+// 子进程环境基底：探测未完成/失败时回退 process.env（= 探测前行为）
+function childBaseEnv() {
+  return loginShellEnv || process.env
+}
+// 起服务前最多等 3s（探测自身单候选 10s 超时；omz 慢启动时宁可先用基底起服务）
+async function awaitLoginShellEnv(maxWaitMs = 3000) {
+  await Promise.race([probeLoginShell(), sleep(maxWaitMs)])
+}
+
+// 插件安装/列表环境：优先用登录 shell 合并结果（多等最多 3s，超时用基底）
+async function pluginEnv(homeDir) {
+  await awaitLoginShellEnv()
+  return market.pnpmEnv(runtimeBinDir(), homeDir, PKG_REGISTRY, childBaseEnv())
 }
 
 function pnpmProfilePaths() {
-  const pnpmBin = ensureGlobalPnpm()
+  const pnpmBin = pnpmCliPath()
   const profileDir = path.join(app.getPath('home'), '.dsh', 'profiles', 'web')
   return { pnpmBin, profileDir }
 }
@@ -798,15 +982,22 @@ function spawnServer(port) {
   const args = ['--expose-internals', bin, 'web', '--host', '127.0.0.1', '--port', String(port), '--no-open']
   for (const ip of lanIPv4s()) args.push('--trusted-host', ip)
   log('main', `spawn dsh ${dshVersion} at http://127.0.0.1:${port} (cwd=${cwd}) trustedHosts=${lanIPv4s().join(',')}`)
-  // 关键：把 pnpm 垫片目录前置到 PATH，否则 dsh 服务进程（含其 web UI 里的
+  // 关键：把 runtime/bin 垫片目录前置到 PATH，否则 dsh 服务进程（含其 web UI 里的
   // 插件卸载入口）spawnSync("pnpm") 会报 "pnpm not found on PATH"。
-  // 打包环境无系统 pnpm，垫片让 dsh 用内置 pnpm（ELECTRON_RUN_AS_NODE）。
-  let serverEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+  // 打包环境无系统 pnpm，垫片让 dsh 用内置 pnpm（ELECTRON_RUN_AS_NODE）；
+  // DSH_DESKTOP_NODE_EXECUTABLE 让垫片 node 找到 Electron 本体（官方同名约定）。
+  // 基底用登录 shell 合并结果（applyConfig 起服务前已 awaitLoginShellEnv）。
+  const baseEnv = childBaseEnv()
+  let serverEnv = {
+    ...baseEnv,
+    ELECTRON_RUN_AS_NODE: '1',
+    DSH_DESKTOP_NODE_EXECUTABLE: process.execPath,
+  }
   try {
-    const shimDir = ensurePnpmShims()
-    serverEnv = { ...serverEnv, PATH: shimDir + path.delimiter + (serverEnv.PATH || '') }
+    serverEnv = { ...serverEnv, PATH: runtimeBinDir() + path.delimiter + (serverEnv.PATH || '') }
+    if (!runtimeReady()) log('main', `runtime 未就绪（${runtimeRoot()}），dsh 内部 pnpm 调用可能失败`)
   } catch (e) {
-    log('main', `ensurePnpmShims failed: ${e.message}`)
+    log('main', `runtime bin 注入失败: ${e.message}`)
   }
   const child = spawn(process.execPath, args, {
     cwd,
@@ -1128,6 +1319,19 @@ function injectRandomUUIDPolyfill(html) {
   return html + tag
 }
 
+// dsh 前端按 location.hostname 判定 loopback，非回环浏览器（局域网访问）会把
+// settings/credentials 镜像降级为 process-local（"settings are unavailable in this
+// browser"，模型配置菜单因此加载失败）。上游设计是配置面仅限本机，直到有真正的
+// 鉴权层；而本代理已有密码登录，且 Host/Origin 已改写为 loopback 通过服务端围栏，
+// 所以在代理层把连接插件的 loopback 判定补为 true。dsh 升级导致特征串变化时
+// replace 不命中，静默降级回原行为（仅报错，无副作用）。
+const LOOPBACK_PATCH_FROM = 'isLoopback: pageLocation === void 0 || isLoopbackHostname(pageLocation.hostname)'
+const LOOPBACK_PATCH_TO = 'isLoopback: true'
+
+function patchLoopbackJs(js) {
+  return js.includes(LOOPBACK_PATCH_FROM) ? js.replace(LOOPBACK_PATCH_FROM, LOOPBACK_PATCH_TO) : js
+}
+
 function startAuthProxy(lanPort, targetPort) {
   const proxy = httpProxy.createProxyServer({
     target: `http://127.0.0.1:${targetPort}`,
@@ -1314,6 +1518,8 @@ async function applyConfig() {
     return false
   }
 
+  // 起服务前等登录 shell 探测结果（最多 3s），使 dsh 服务进程继承用户完整 PATH
+  await awaitLoginShellEnv()
   const started = await startServerWithRetry(gen)
   if (gen !== bootGen) {
     // A newer applyConfig() owns the lifecycle now; do not touch its server.
@@ -1438,7 +1644,26 @@ function createWindow() {
     ...(saved && Number.isFinite(saved.x) && Number.isFinite(saved.y) ? { x: saved.x, y: saved.y } : {}),
     title: APP_TITLE,
     show: false,
-    backgroundColor: '#0b0d16',
+    // 标题栏对齐官方 0.2.0（lib/main.js createWindow 同款）：macOS hiddenInset +
+    // 红绿灯 (16,18) + sidebar vibrancy + 透明底；Windows hidden + caption overlay；
+    // 其余平台保留原生标题栏
+    ...(process.platform === 'darwin' ? {
+      titleBarStyle: 'hiddenInset',
+      trafficLightPosition: { x: 16, y: 18 },
+      vibrancy: 'sidebar',
+      visualEffectState: 'active',
+      backgroundColor: '#00000000',
+    } : process.platform === 'win32' ? {
+      titleBarStyle: 'hidden',
+      titleBarOverlay: {
+        height: 40,
+        color: nativeTheme.shouldUseDarkColors ? '#1b1b1c' : '#f9fafb',
+        symbolColor: nativeTheme.shouldUseDarkColors ? '#f9fafb' : '#0f1115',
+      },
+      backgroundColor: '#0b0d16',
+    } : {
+      backgroundColor: '#0b0d16',
+    }),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -1450,8 +1675,54 @@ function createWindow() {
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'))
   setupSelectionAsk(mainWindow.webContents)
   // 每次页面加载完成（含 index.html / dsh web 导航）应用主窗口缩放
-  mainWindow.webContents.on('did-finish-load', () => applyMainZoom())
+  mainWindow.webContents.on('did-finish-load', () => {
+    applyMainZoom()
+    // 窗口 chrome 注入（对齐官方 hiddenInset 行为）：
+    // 1) 顶部 36px 全宽拖拽条——原生 titlebar hit-test 不稳定（有时能拖有时不能），
+    //    用固定 drag 区保证按住顶部必可拖；交互元素 no-drag 从拖拽区挖除保持可点。
+    //    伪元素不设 z-index：绘制在内容层之下不挡 DOM 点击；drag 区域按元素声明
+    //    在 layout 层合成，与 z-index/绘制顺序无关。
+    // 2) sidebar 避让红绿灯：0.1.1 UI 的 logoRow 顶到窗口左上角会被红绿灯压住
+    //    （官方 0.2.0 UI 自带适配，本代没有）。!important 必须有：sidebar 的
+    //    <style> 是 JS 动态插到 head 的，普通规则会被原 padding shorthand 压回去。
+    //    类名为 dsh 0.1.1-rc.2 混淆名，dsh 升级后失效仅退化为遮挡，不影响功能。
+    mainWindow.webContents.insertCSS(
+      'body::before{content:"";position:fixed;top:0;left:0;right:0;height:36px;'
+      + '-webkit-app-region:drag}'
+      + ':is(a,button,input,textarea,select,label,summary,[role="button"],'
+      + '[role="link"],[role="menuitem"],[role="tab"],[contenteditable="true"],.no-drag)'
+      + '{-webkit-app-region:no-drag}'
+      + '.hHd-Xa_root{padding-top:36px !important}'
+      + '.hHd-Xa_root.hHd-Xa_collapsed{padding-top:44px !important}'
+    )
+      .then(() => mainWindow.webContents.executeJavaScript(
+        `(() => { const bar = getComputedStyle(document.body, '::before').webkitAppRegion`
+        + `; const root = document.querySelector('.hHd-Xa_root')`
+        + `; const pad = root ? getComputedStyle(root).paddingTop : 'no-el'`
+        + `; return bar + ', sidebar=' + pad })()`
+      ))
+      .then((v) => log('main', `窗口 chrome 注入（${v}）`))
+      .catch((e) => log('main', `窗口 chrome 注入失败: ${e && e.message}`))
+  })
   mainWindow.once('ready-to-show', () => mainWindow.show())
+  // vibrancy 生命周期对齐官方 applyBackdrop：最小化/隐藏时撤材质换不透明底，
+  // 避免透明窗口最小化缩略图/恢复闪烁异常
+  if (process.platform === 'darwin') {
+    const applyBackdrop = () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return
+      if (mainWindow.isMinimized() || !mainWindow.isVisible()) {
+        mainWindow.setVibrancy(null)
+        mainWindow.setBackgroundColor(nativeTheme.shouldUseDarkColors ? '#1b1b1c' : '#f9fafb')
+      } else {
+        mainWindow.setVibrancy('sidebar')
+        mainWindow.setBackgroundColor('#00000000')
+      }
+    }
+    mainWindow.on('minimize', applyBackdrop)
+    mainWindow.on('hide', applyBackdrop)
+    mainWindow.on('restore', applyBackdrop)
+    mainWindow.on('show', applyBackdrop)
+  }
 
   // 主窗口位置/尺寸变化时持久化（防抖 600ms）
   let saveBoundsTimer = null
@@ -1654,7 +1925,7 @@ async function handleDesktopApi(req, res) {
       if (!pkg) { res.writeHead(400); res.end(JSON.stringify({ ok: false, log: '缺少包名' })); return }
       try {
         const { pnpmBin, profileDir } = pnpmProfilePaths()
-        const env = pluginEnv(app.getPath('home'))
+        const env = await pluginEnv(app.getPath('home'))
         const r = await market.runPnpm(pnpmBin, profileDir, [action, pkg], env)
         if (r.code === 0) {
           await market.runDshPlugin(dshBinPath(), app.getPath('home'), [action, pkg], env)
@@ -1671,7 +1942,7 @@ async function handleDesktopApi(req, res) {
   if (req.method === 'GET' && url === '/desktop/plugin-list') {
     try {
       const { pnpmBin, profileDir } = pnpmProfilePaths()
-      const list = await market.pnpmListPlugins(pnpmBin, profileDir, pluginEnv(app.getPath('home')))
+      const list = await market.pnpmListPlugins(pnpmBin, profileDir, await pluginEnv(app.getPath('home')))
       res.writeHead(200)
       res.end(JSON.stringify(list))
     } catch (e) {
@@ -2483,7 +2754,7 @@ function registerIpc() {
       return { ok: false, log: 'SDK 版本不兼容，无法安装此插件：\n' + warnings.join('\n') + '\n请等待插件作者更新或升级 Harness SDK。' }
     }
     const { pnpmBin, profileDir } = pnpmProfilePaths()
-    const env = pluginEnv(app.getPath('home'))
+    const env = await pluginEnv(app.getPath('home'))
     const r = await market.runPnpm(pnpmBin, profileDir, ['add', String(pkg)], env)
     if (r.code === 0) {
       await market.runDshPlugin(dshBinPath(), app.getPath('home'), ['add', String(pkg)], env)
@@ -2508,7 +2779,7 @@ function registerIpc() {
       return { ok: !!(r.json && r.json.ok), log: (r.json && r.json.log) || r.text || ('HTTP ' + r.status) }
     }
     const { pnpmBin, profileDir } = pnpmProfilePaths()
-    const env = pluginEnv(app.getPath('home'))
+    const env = await pluginEnv(app.getPath('home'))
     const profilePkgPath = path.join(profileDir, 'package.json')
     const r = await market.runPnpm(pnpmBin, profileDir, ['remove', String(pkg)], env)
     if (r.code === 0) {
@@ -2537,7 +2808,7 @@ function registerIpc() {
       return []
     }
     const { pnpmBin, profileDir } = pnpmProfilePaths()
-    return market.pnpmListPlugins(pnpmBin, profileDir, pluginEnv(app.getPath('home')))
+    return market.pnpmListPlugins(pnpmBin, profileDir, await pluginEnv(app.getPath('home')))
   })
 }
 
@@ -2563,6 +2834,18 @@ async function onReady() {
   applyFloatState()
   registerScreenMetricsListener()
   registerGlobalShortcuts()
+  // 运行时目录：dev 下缺失现场补建（postinstall/prestart 通常已生成）；
+  // 就绪后清理旧版 userData/pnpm-global 与 userData/shims，并异步校验 payloadDigest。
+  // 登录 shell 探测并行启动（applyConfig 起服务前会等待，最多 3s）。
+  probeLoginShell()
+  try {
+    if (await ensureRuntimeReady()) {
+      cleanupLegacyRuntimeCopies()
+      verifyRuntimePayload().catch(() => {})
+    }
+  } catch (e) {
+    log('main', `runtime 准备失败: ${e && e.message}`)
+  }
   try {
     await applyConfig()
   } catch (e) {

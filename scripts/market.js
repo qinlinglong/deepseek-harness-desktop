@@ -338,28 +338,19 @@ async function browseMarket(source) {
 }
 
 // ---------------- 安装执行器（dsh plugin --profile web add/remove） ----------------
-// 生成 pnpm/node 垫片，使打包后的 Electron（自带 Node）可在无系统 Node/pnpm 时安装插件。
-// shimDir 必须是可写目录（如 userData/shims）；electronPath 用 process.execPath，pnpmCliPath 指向打包的 pnpm。
-function buildPnpmShims(shimDir, electronPath, pnpmCliPath) {
-  require('fs').mkdirSync(shimDir, { recursive: true })
-  const e = JSON.stringify(electronPath)
-  const c = JSON.stringify(pnpmCliPath)
-  const nodeShim = '#!/bin/sh\n exec ' + e + ' --expose-internals "$@"\n'
-  const pnpmShim = '#!/bin/sh\n DIR="$(cd "$(dirname "$0")" && pwd)"\n exec "$DIR/node" ' + c + ' "$@"\n'
-  const fs = require('fs')
-  const nodePath = require('path').join(shimDir, 'node')
-  const pnpmPath = require('path').join(shimDir, 'pnpm')
-  fs.writeFileSync(nodePath, nodeShim, { mode: 0o755 })
-  fs.writeFileSync(pnpmPath, pnpmShim, { mode: 0o755 })
-  return shimDir
-}
-
-// 安装用的环境变量：把垫片目录前置到 PATH，并锁定为国内公开源（淘宝 npmmirror）。
-function pnpmEnv(shimDir, homeDir, registry) {
+// 安装用的环境变量：baseEnv 通常为登录 shell 探测结果（main.js loginShellEnv，
+// 带用户 nvm/homebrew 的 PATH），探测未完成时回退 process.env。
+// 在其上叠加：runtime/bin 垫片前置 PATH（dsh 内部 spawnSync("pnpm") 依赖）、
+// DSH_DESKTOP_NODE_EXECUTABLE（垫片 node 找到 Electron 本体）、
+// 锁定国内公开源（淘宝 npmmirror）、HOME 指向 profile 归属用户。
+function pnpmEnv(shimDir, homeDir, registry, baseEnv) {
+  const base = baseEnv || process.env
   const reg = registry || 'https://registry.npmmirror.com'
   return {
-    PATH: shimDir + require('path').delimiter + (process.env.PATH || ''),
+    ...base,
+    PATH: shimDir + require('path').delimiter + (base.PATH || ''),
     ELECTRON_RUN_AS_NODE: '1',
+    DSH_DESKTOP_NODE_EXECUTABLE: process.execPath,
     HOME: homeDir,
     npm_config_registry: reg,
     // 市场 profile 是 pnpm workspace 根，向其直接添加依赖需放开该限制
@@ -444,7 +435,6 @@ module.exports = {
   browseMarket,
   parseJsonSource,
   parseHtmlSource,
-  buildPnpmShims,
   pnpmEnv,
   runDshPlugin,
   listInstalledPlugins,

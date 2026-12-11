@@ -1,6 +1,6 @@
 // dsh-desktop 冒烟测试（harness rc.8 合并回归）
 // 运行：node_modules/.bin/electron scripts/smoke.cjs
-// 覆盖：静态语法/依赖版本 → dsh 服务启动/CLI → Web UI DOM → MINI_CSS 注入
+// 覆盖：静态语法/依赖版本 → 运行时目录(runtime/pnpm+bin+digest) → dsh 服务启动/CLI → Web UI DOM → MINI_CSS 注入
 'use strict'
 const { app, BrowserWindow } = require('electron')
 const { spawn, execFileSync } = require('node:child_process')
@@ -26,10 +26,10 @@ const MINI_CSS = `
 
 // ---------- 静态检查 ----------
 function staticChecks() {
-  for (const f of ['main.js', 'preload.js', 'renderer/mini.js', 'renderer/index.html', 'scripts/native-float.js']) {
+  for (const f of ['main.js', 'preload.js', 'renderer/mini.js', 'renderer/index.html', 'scripts/native-float.js', 'scripts/build-runtime.cjs', 'scripts/market.js']) {
     const p = path.join(ROOT, f)
     if (!fs.existsSync(p)) { check(`file exists ${f}`, false); continue }
-    if (f.endsWith('.js')) {
+    if (/\.(js|cjs|mjs)$/.test(f)) {
       try { execFileSync(process.execPath, ['--check', p], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }); check(`syntax ${f}`, true) }
       catch (e) { check(`syntax ${f}`, false, String(e.stderr || e.message)) }
     } else {
@@ -45,8 +45,20 @@ function staticChecks() {
   const mainSrc = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8')
   check('MINI_CSS 含压平 frame 左侧空白列规则', mainSrc.includes('[class$="_frame"]') && /grid-template-columns:\s*0px/.test(mainSrc))
   check('MINI_CSS 使用 data-slot 语义', mainSrc.includes('[data-slot="sidebar"]') && mainSrc.includes('[data-slot="details"]'))
-  check('spawn 带 --no-open（启动不自动开网页）', /\x27--no-open\x27/.test(mainSrc))
-  check('spawnServer 注入 pnpm 垫片 PATH（dsh 网页卸载插件不再报 pnpm not found）', mainSrc.includes('ensurePnpmShims') && /spawnServer[\s\S]*?PATH: shimDir/.test(mainSrc))
+  check('spawn 注入 --no-open（启动不自动开网页）', /\x27--no-open\x27/.test(mainSrc))
+  check('spawnServer 注入 runtime/bin 垫片 PATH（dsh 网页卸载插件不再报 pnpm not found）',
+    mainSrc.includes('runtimeBinDir()') && /spawnServer[\s\S]*?PATH: runtimeBinDir\(\)/.test(mainSrc) && mainSrc.includes('DSH_DESKTOP_NODE_EXECUTABLE'))
+  check('main 已移除旧版 userData pnpm-global 拷贝（运行时目录化）',
+    !mainSrc.includes('ensureGlobalPnpm') && !mainSrc.includes('pnpm-global/node_modules'))
+  check('main 使用 runtime/pnpm 而非 node_modules/pnpm 作为 pnpm cli 首选',
+    /function pnpmCliPath\(\)[\s\S]*?runtimeRoot\(\)[\s\S]*?'pnpm'/.test(mainSrc))
+  check('main 启动清理旧版 pnpm-global/shims 遗留', mainSrc.includes('cleanupLegacyRuntimeCopies'))
+  check('main 启动校验 runtime payloadDigest', mainSrc.includes('verifyRuntimePayload') && mainSrc.includes('payloadDigest'))
+  check('登录 shell 环境探测已实现',
+    mainSrc.includes('_DSH_SHELL_ENV_DELIMITER_') && mainSrc.includes('mergeLoginShellEnvironment') && mainSrc.includes('readDesktopLoginShellEnvironment'))
+  check('登录 shell 探测不覆盖 DSH_*/ELECTRON_* 前缀变量', mainSrc.includes("LOGIN_OWNED_PREFIXES = ['DSH_', 'ELECTRON_']"))
+  check('build-runtime 生成器存在', fs.existsSync(path.join(ROOT, 'scripts', 'build-runtime.cjs')))
+  check('package.json 声明 extraResources runtime', JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).build.extraResources.some((r) => r.to === 'runtime'))
   check('快捷指令 data/IPC 已实现', mainSrc.includes('DEFAULT_PROMPTS') && mainSrc.includes('dsh:get-prompts') && mainSrc.includes('mini:run-prompt'))
   check('划词唤起已实现', mainSrc.includes('setupSelectionAsk') && mainSrc.includes('params.selectionText') && mainSrc.includes('askWithSelection'))
   const miniSrc = fs.readFileSync(path.join(ROOT, 'renderer/mini.html'), 'utf8') + fs.readFileSync(path.join(ROOT, 'renderer/mini.js'), 'utf8')
@@ -81,7 +93,7 @@ function staticChecks() {
   // 市场仅保留名字搜索，无筛选控件；排序/默认条件内嵌对齐市场源默认（如 dsh.market 实用分降序）
   check('市场仅保留名字搜索(无筛选控件)', idxHtml.includes('id="marketSearch"') && !idxHtml.includes('mktSort') && !idxHtml.includes('mktView') && !idxHtml.includes('mktStars'))
   // 防止 market 方法被裸调用（如 normalizeMarketSources 忘写 market. 前缀 → 启动时 ReferenceError）
-  const bareMarketCall = /[^.\w](normalizeMarketSources|runDshPlugin|listInstalledPlugins|browseMarket|buildPnpmShims|pnpmEnv)\(/.test(mainSrc)
+  const bareMarketCall = /[^.\w](normalizeMarketSources|runDshPlugin|listInstalledPlugins|browseMarket|pnpmEnv)\(/.test(mainSrc)
   check('main 中 market 方法均带 market. 前缀', !bareMarketCall)
   // index.html 内联脚本语法检查（防括号不闭合导致整页 JS 失效、设置页打不开）
   try {
@@ -140,30 +152,55 @@ function marketChecks() {
   }
 }
 
-// ---------- 自包含 pnpm：无系统 Node/pnpm 也能安装插件 ----------
-function pnpmSelfContainedCheck() {
+// ---------- 运行时目录自包含：无系统 Node/pnpm 也能安装插件 ----------
+// 覆盖 runtime/{pnpm,bin} 三件事：版本声明齐全、payloadDigest 校验（损坏自愈）、
+// 经 runtime/bin 垫片跑 pnpm（cwd 取临时“项目目录”，复现 pnpm 位于项目 node_modules
+// 时 re-exec 的风险场景 —— runtime/pnpm 不在 node_modules 下，必须不触发 re-exec）。
+async function runtimeSelfContainedCheck() {
   let market = null
   try { market = require(path.join(ROOT, 'scripts', 'market.js')) } catch (e) { check('require market.js', false, e.message); return }
-  const pnpmSrc = path.join(ROOT, 'node_modules', 'pnpm')
-  const pnpmBin = path.join(pnpmSrc, 'bin', 'pnpm.cjs')
-  check('pnpm 已随应用打包', fs.existsSync(pnpmBin), pnpmBin)
-  if (!fs.existsSync(pnpmBin)) return
-  // 复制成“全局”布局（避免 pnpm 误判为项目本地而 re-exec 失败）。
-  // 每次都强制重建：/var/folders 临时目录可能被系统清理或残留旧版本，
-  // 仅靠 existsSync 判断会沿用损坏/过期的 pnpm 拷贝。
-  const gRoot = path.join(os.tmpdir(), 'dsh-smoke-pnpm', 'node_modules')
-  const gDst = path.join(gRoot, 'pnpm')
-  if (fs.existsSync(gDst)) fs.rmSync(gDst, { recursive: true })
-  fs.mkdirSync(gRoot, { recursive: true })
-  fs.cpSync(pnpmSrc, gDst, { recursive: true })
-  const shimDir = path.join(os.tmpdir(), 'dsh-smoke-shims')
-  market.buildPnpmShims(shimDir, process.execPath, path.join(gDst, 'bin', 'pnpm.cjs'))
-  const env = market.pnpmEnv(shimDir, process.env.HOME, 'https://registry.npmmirror.com')
+  let build = null
+  try { build = require(path.join(ROOT, 'scripts', 'build-runtime.cjs')) } catch (e) { check('require build-runtime.cjs', false, e.message); return }
+  // 幂等构建（postinstall 已生成时只做 digest 校验 + 刷新垫片）
+  try { await build.buildRuntime({ quiet: true }) } catch (e) { check('buildRuntime 执行', false, e.message); return }
+  const runtimeDir = build.RUNTIME_DIR
+  const versions = JSON.parse(fs.readFileSync(path.join(runtimeDir, 'versions.json'), 'utf8'))
+  check('runtime/versions.json 版本声明齐全',
+    versions.schemaVersion === 1 && !!versions.app && !!versions.dsh && !!versions.pnpm && !!versions.electron && !!versions.payloadDigest,
+    `app=${versions.app} dsh=${versions.dsh} pnpm=${versions.pnpm}`)
+  const pnpmBin = path.join(runtimeDir, 'pnpm', 'bin', 'pnpm.cjs')
+  check('runtime/pnpm 已随运行时目录构建（脱离 node_modules）', fs.existsSync(pnpmBin), pnpmBin)
+  check('runtime/bin 垫片存在（node + pnpm）',
+    fs.existsSync(path.join(runtimeDir, 'bin', 'node')) && fs.existsSync(path.join(runtimeDir, 'bin', 'pnpm')))
+  // payloadDigest 校验（main.js 启动校验的同一逻辑）
+  try {
+    const digest = await build.hashTree(path.join(runtimeDir, 'pnpm'))
+    check('runtime payloadDigest 校验通过', digest === versions.payloadDigest, digest.slice(0, 23) + '…')
+  } catch (e) {
+    check('runtime payloadDigest 校验通过', false, e.message)
+  }
+  // 经垫片跑 pnpm --version：cwd 放临时项目目录，模拟 profile 场景的 re-exec 风险
+  const fakeProject = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-smoke-runtime-cwd-'))
+  fs.writeFileSync(path.join(fakeProject, 'package.json'), JSON.stringify({ name: 'cwd-probe', private: true }) + '\n')
+  const shimEnv = {
+    ...process.env,
+    PATH: path.join(runtimeDir, 'bin') + path.delimiter + (process.env.PATH || ''),
+    ELECTRON_RUN_AS_NODE: '1',
+    DSH_DESKTOP_NODE_EXECUTABLE: process.execPath,
+  }
+  try {
+    const r = execFileSync(path.join(runtimeDir, 'bin', 'pnpm'), ['--version'], { env: shimEnv, cwd: fakeProject, encoding: 'utf8', timeout: 30000 })
+    check('runtime 垫片 pnpm 可运行（cwd=项目目录，无 re-exec 失败）', r.trim() === versions.pnpm, `输出=${r.trim()} 期望=${versions.pnpm}`)
+  } catch (e) {
+    check('runtime 垫片 pnpm 可运行（cwd=项目目录，无 re-exec 失败）', false, String(e.stderr || e.message).split('\n')[0])
+  }
+  try { fs.rmSync(fakeProject, { recursive: true, force: true }) } catch (_) {}
+  // dsh 插件列表走 runtime 垫片 + 登录环境基底（process.env），应无 pnpm not found
+  const env = market.pnpmEnv(path.join(runtimeDir, 'bin'), process.env.HOME, 'https://registry.npmmirror.com', process.env)
   const binPath = path.join(ROOT, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
-  return market.runDshPlugin(binPath, process.env.HOME, ['ls'], env).then((r) => {
-    const bad = /pnpm not found|Cannot find module .*node_modules\/pnpm/.test(r.log || '')
-    check('自包含 pnpm 可运行（无需系统 pnpm/node）', !bad, bad ? (r.log || '').split('\n')[0] : 'exit=' + r.code)
-  })
+  const r2 = await market.runDshPlugin(binPath, process.env.HOME, ['ls'], env)
+  const bad = /pnpm not found|Cannot find module .*node_modules\/pnpm|ERR_PNPM_UNEXPECTED_STORE/.test(r2.log || '')
+  check('自包含 pnpm 可运行（无需系统 pnpm/node）', !bad, bad ? (r2.log || '').split('\n')[0] : 'exit=' + r2.code)
 }
 
 // ---------- 起 dsh 服务（隔离 HOME，随机端口） ----------
@@ -294,11 +331,15 @@ async function domChecks() {
   try { win.destroy() } catch (_) {}
 }
 
+// domChecks 结束销毁窗口后，Electron 默认在无窗口时退出（exit=0）——
+// 汇总行与 app.exit(退出码) 就永远执行不到。冒烟必须由 app.exit 显式收尾。
+app.on('window-all-closed', () => {})
+
 app.whenReady().then(async () => {
   const t0 = Date.now()
   staticChecks()
   marketChecks()
-  await pnpmSelfContainedCheck()
+  await runtimeSelfContainedCheck()
   const html = await serverChecks()
   if (html) await domChecks()
   else check('跳过 DOM 渲染（服务未就绪）', false)

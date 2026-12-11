@@ -16,13 +16,20 @@
   "private": true,
   "scripts": {
     "start": "electron .",
+    "build:runtime": "node scripts/build-runtime.cjs",
+    "postinstall": "node scripts/build-runtime.cjs",
+    "prestart": "node scripts/build-runtime.cjs",
     "gen:icon": "node scripts/gen-icon.mjs",
     "verify:native": "node scripts/verify-native.mjs",
     "smoke": "electron scripts/smoke.cjs",
     "dist": "electron-builder",
+    "predist": "node scripts/build-runtime.cjs",
     "dist:mac": "electron-builder --mac --arm64 --x64",
+    "predist:mac": "node scripts/build-runtime.cjs",
     "dist:win": "electron-builder --win",
-    "dist:linux": "electron-builder --linux"
+    "predist:win": "node scripts/build-runtime.cjs",
+    "dist:linux": "electron-builder --linux",
+    "predist:linux": "node scripts/build-runtime.cjs"
   },
   "dependencies": {
     "@deepseek-ai/cordis-plugin-group": "1.0.1",
@@ -72,6 +79,12 @@
     "asarUnpack": [
       "**/node_modules/**"
     ],
+    "extraResources": [
+      {
+        "from": "runtime",
+        "to": "runtime"
+      }
+    ],
     "files": [
       "main.js",
       "preload.js",
@@ -79,7 +92,9 @@
       "assets/icons/**",
       "scripts/market.js",
       "scripts/native-float.js",
-      "node_modules/**"
+      "scripts/build-runtime.cjs",
+      "node_modules/**",
+      "!node_modules/pnpm"
     ],
     "directories": {
       "buildResources": "build",
