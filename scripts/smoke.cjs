@@ -201,9 +201,12 @@ async function runtimeSelfContainedCheck() {
     DSH_DESKTOP_NODE_EXECUTABLE: process.execPath,
   }
   // Windows 上垫片是 pnpm.cmd（extensionless 的 sh 脚本 CreateProcess 不认）
-  const pnpmShimFile = path.join(runtimeDir, 'bin', process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm')
+  const isWin = process.platform === 'win32'
+  const pnpmShimFile = path.join(runtimeDir, 'bin', isWin ? 'pnpm.cmd' : 'pnpm')
   try {
-    const r = execFileSync(pnpmShimFile, ['--version'], { env: shimEnv, cwd: fakeProject, encoding: 'utf8', timeout: 30000 })
+    // Windows 的 .cmd 不能直接 execFile：Node 18.20+ 的安全修复要求经 shell 解析
+    // （否则 EINVAL），这里用 shell 执行，等价于用户环境里 cmd 解析 PATHEXT 的路径。
+    const r = execFileSync(pnpmShimFile, ['--version'], { env: shimEnv, cwd: fakeProject, encoding: 'utf8', timeout: 30000, shell: isWin })
     check('runtime 垫片 pnpm 可运行（cwd=项目目录，无 re-exec 失败）', r.trim() === versions.pnpm, `输出=${r.trim()} 期望=${versions.pnpm}`)
   } catch (e) {
     check('runtime 垫片 pnpm 可运行（cwd=项目目录，无 re-exec 失败）', false, String(e.stderr || e.message).split('\n')[0])
