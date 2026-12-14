@@ -328,7 +328,16 @@ async function domChecks() {
         sidebarBefore: disp('[data-slot="sidebar"]'),
         // 0.2.x 的右侧栏 slot 由 details 改为 rightbar；两者都探测以兼容 0.1.x
         detailsBefore: disp('[data-slot="rightbar"]') || disp('[data-slot="details"]'),
-        hasNewSession: !!document.querySelector('button[aria-label="新建会话"]'),
+        // 0.2.x 起 slot 命名空间化；aria-label 随界面语言变化（CI en-US / 本地 zh-CN），
+        // 断言必须语言无关：优先 data-slot，再退化到中英文 label 正则。
+        hasNewSession: (() => {
+          const slot = document.querySelector('[data-slot="sidebar.session.action"]')
+          if (slot) return true
+          return Array.from(document.querySelectorAll('button')).some((b) => {
+            const label = b.getAttribute('aria-label') || b.textContent || ''
+            return /新建会话|new session|new chat/i.test(label)
+          })
+        })(),
         // 0.2.x 对话区 slot 命名空间化（main.conversation / conversation.header）
         hasConversation: !!document.querySelector('[data-slot="main.conversation"], [data-slot="conversation.header"], [data-slot="conversation"]'),
         hasComposer: !!document.querySelector('[data-slot="conversation.composer"], textarea'),
