@@ -102,3 +102,31 @@
 | 原生模块 | 双架构 | verify-native：sharp/koffi/node-pty/require-builtin + 版本对齐 + runtime 全绿 |
 
 > 本轮产物由合并后的 main（86e49a8）重新打包，不再是合并前的旧包。
+
+## 打 tag / CI 发布（2026-12-14）
+
+`v0.2.0` tag 推送后 CI 连续失败 3 次，逐轮定位并修复（均为**测试/打包断言**问题，非产品代码）：
+
+| 轮次 | 失败点 | 根因 | 修复 |
+| --- | --- | --- | --- |
+| #1 | 三平台 smoke | 断言写死 `aria-label="新建会话"`，CI runner 是 en-US | 改为优先 `[data-slot="sidebar.session.action"]`，再退化为中英文 label 正则 |
+| #2 | Windows smoke ×2 / Linux verify | ① Windows 上垫片是 `pnpm.cmd`，`spawnSync` 直接跑 extensionless sh 报 ENOENT；② MINI_CSS 逐字比对受 CRLF 影响；③ Linux 仍断言 `landlock-run`（0.2.x 已换成 `node-addon-system`） | ① 按平台取 `pnpm.cmd`；② 比对前统一换行；③ 断言改为 `node-addon-system-<k>`（Windows 跳过） |
+| #3 | Windows smoke ×1 | Node 18.20+ 禁止 `execFileSync` 直接执行 `.cmd`（EINVAL） | Windows 下 `shell: true` 经 cmd 解析 |
+| #4 | **全绿** | — | macOS/Windows/Linux 三平台 build + smoke + verify 全通过，Release 发布成功 |
+
+期间还发现并修掉一个**真实打包缺陷**：
+
+> x64 包里只有 `node-addon-system-darwin-arm64`，没有 darwin-x64 —— dsh 0.2.x 的沙箱底层
+> `@deepseek-ai/node-addon-system` 是 optional 平台包，未显式声明时 Intel 包会缺 `system.node`，
+> 沙箱初始化失败。已显式声明 `-darwin-{x64,arm64}@0.1.2`，verify-native 增加存在性 + 版本对齐断言。
+
+### 发布结果
+
+| 项 | 值 |
+| --- | --- |
+| Release | https://github.com/qinlinglong/deepseek-harness-desktop/releases/tag/v0.2.0（draft: false） |
+| macOS | `-arm64.dmg` / `-arm64-mac.zip`、`.dmg` / `-mac.zip`（x64） |
+| Windows | `DeepSeek.Harness.Setup.0.2.0.exe`、`-portable.exe` |
+| Linux | `DeepSeek.Harness-0.2.0.AppImage`、`dsh-desktop_0.2.0_amd64.deb` |
+| 更新清单 | `latest-mac.yml` / `latest.yml` / `latest-linux.yml` |
+| 插件门闸 | `dsh-claude-move` 已由作者升级到 0.4.24（显式支持 `>=0.2.3-0`），启动不再被跳过，**无需 allow-version 豁免**（`version-exemptions` 为空） |
