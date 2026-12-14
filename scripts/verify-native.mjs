@@ -97,8 +97,11 @@ function makeChecks(k) {
     },
     { name: 'node-addon-require-builtin', match: (p) => p.includes(`require-builtin-${k}`) },
   ]
-  if (PLATFORM === 'linux') {
-    checks.push({ name: 'landlock', match: (p) => p.includes('landlock-run-linux') })
+  // dsh 0.2.x 的沙箱底层从 landlock-run 换成 @deepseek-ai/node-addon-system
+  // （darwin/linux 各有平台包；Windows 走 dsh-sandbox-windows-acl，无原生包。
+  //  它不在直接依赖里，必须跟着 dsh 传递进来，缺少时沙箱初始化会失败）
+  if (PLATFORM !== 'win32') {
+    checks.push({ name: 'node-addon-system', match: (p) => p.includes(`node-addon-system-${k}`) })
   }
   return checks
 }
@@ -181,6 +184,11 @@ function checkVersionAlignment(resourcesDir, k) {
   const rabPlat = pkgJsonAt(base, `node-addon-require-builtin-${k}`)
   if (rab && rabPlat && rab.version !== rabPlat.version) {
     problems.push(`node-addon-require-builtin ${rab.version} 与平台包 ${rabPlat.version} 版本不一致`)
+  }
+  const nas = pkgJsonAt(base, '@deepseek-ai/node-addon-system')
+  const nasPlat = pkgJsonAt(base, `@deepseek-ai/node-addon-system-${k}`)
+  if (nas && nasPlat && nas.version !== nasPlat.version) {
+    problems.push(`node-addon-system ${nas.version} 与平台包 ${nasPlat.version} 版本不一致`)
   }
   return problems
 }

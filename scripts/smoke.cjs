@@ -50,7 +50,8 @@ function staticChecks() {
     mainSrc.includes('[data-slot="sidebar"]') && mainSrc.includes('[data-slot="rightbar"]') && mainSrc.includes('[data-slot="details"]'))
   // 冒烟脚本里的 MINI_CSS 必须与 main.js 完全一致，否则测的不是真实注入规则
   const mainMini = (mainSrc.match(/const MINI_CSS = `([\s\S]*?)`/) || [])[1]
-  check('smoke 的 MINI_CSS 与 main.js 一致', !!mainMini && mainMini.trim() === MINI_CSS.trim())
+  const norm = (v) => String(v || '').replace(/\r\n/g, '\n').trim()
+  check('smoke 的 MINI_CSS 与 main.js 一致（忽略 CRLF 差异）', !!mainMini && norm(mainMini) === norm(MINI_CSS))
   check('spawn 注入 --no-open（启动不自动开网页）', /\x27--no-open\x27/.test(mainSrc))
   check('spawnServer 注入 runtime/bin 垫片 PATH（dsh 网页卸载插件不再报 pnpm not found）',
     mainSrc.includes('runtimeBinDir()') && /spawnServer[\s\S]*?PATH: runtimeBinDir\(\)/.test(mainSrc) && mainSrc.includes('DSH_DESKTOP_NODE_EXECUTABLE'))
@@ -199,8 +200,10 @@ async function runtimeSelfContainedCheck() {
     ELECTRON_RUN_AS_NODE: '1',
     DSH_DESKTOP_NODE_EXECUTABLE: process.execPath,
   }
+  // Windows 上垫片是 pnpm.cmd（extensionless 的 sh 脚本 CreateProcess 不认）
+  const pnpmShimFile = path.join(runtimeDir, 'bin', process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm')
   try {
-    const r = execFileSync(path.join(runtimeDir, 'bin', 'pnpm'), ['--version'], { env: shimEnv, cwd: fakeProject, encoding: 'utf8', timeout: 30000 })
+    const r = execFileSync(pnpmShimFile, ['--version'], { env: shimEnv, cwd: fakeProject, encoding: 'utf8', timeout: 30000 })
     check('runtime 垫片 pnpm 可运行（cwd=项目目录，无 re-exec 失败）', r.trim() === versions.pnpm, `输出=${r.trim()} 期望=${versions.pnpm}`)
   } catch (e) {
     check('runtime 垫片 pnpm 可运行（cwd=项目目录，无 re-exec 失败）', false, String(e.stderr || e.message).split('\n')[0])
