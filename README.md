@@ -2,7 +2,7 @@
 
 # DeepSeek Harness Desktop
 
-> Open Source: <https://github.com/qinlinglong/deepseek-harness-desktop>
+> Open Source: <https://github.com/qinlinglong/dsh-desktop>
 
 A cross-platform desktop application (Electron) built on [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness), **no command line required**. The Node.js runtime, `@deepseek-ai/dsh` and all dependencies are bundled — just double-click to run. No Node.js installation or commands needed.
 
@@ -86,7 +86,7 @@ Browse, install and uninstall deepseek-harness plugins in-app:
 
 ## Download & Install
 
-Download platform artifacts from [GitHub Releases](https://github.com/qinlinglong/deepseek-harness-desktop/releases):
+Download platform artifacts from [GitHub Releases](https://github.com/qinlinglong/dsh-desktop/releases):
 
 | Platform | Installer |
 |----------|-----------|

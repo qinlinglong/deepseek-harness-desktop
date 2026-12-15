@@ -124,7 +124,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| Release | https://github.com/qinlinglong/deepseek-harness-desktop/releases/tag/v0.2.0（draft: false） |
+| Release | https://github.com/qinlinglong/dsh-desktop/releases/tag/v0.2.0（draft: false） |
 | macOS | `-arm64.dmg` / `-arm64-mac.zip`、`.dmg` / `-mac.zip`（x64） |
 | Windows | `DeepSeek.Harness.Setup.0.2.0.exe`、`-portable.exe` |
 | Linux | `DeepSeek.Harness-0.2.0.AppImage`、`dsh-desktop_0.2.0_amd64.deb` |

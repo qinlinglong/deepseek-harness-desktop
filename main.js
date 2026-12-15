@@ -2201,8 +2201,8 @@ function configureAboutPanel() {
     app.setAboutPanelOptions({
       applicationName: APP_TITLE,
       applicationVersion: app.getVersion(),
-      credits: '项目地址：https://github.com/qinlinglong/deepseek-harness-desktop',
-      website: 'https://github.com/qinlinglong/deepseek-harness-desktop',
+      credits: '项目地址：https://github.com/qinlinglong/dsh-desktop',
+      website: 'https://github.com/qinlinglong/dsh-desktop',
     })
   } catch (_) {}
 }

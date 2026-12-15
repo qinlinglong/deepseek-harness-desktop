@@ -2,7 +2,7 @@
 
 # DeepSeek Harness 桌面版
 
-> 开源地址：<https://github.com/qinlinglong/deepseek-harness-desktop>
+> 开源地址：<https://github.com/qinlinglong/dsh-desktop>
 
 基于 [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) 的跨平台桌面应用（Electron），**免命令行安装**。打包时已将 Node.js 运行时、`@deepseek-ai/dsh` 及全部依赖内置，双击即用，无需安装 Node.js、无需执行任何命令。
 
@@ -86,7 +86,7 @@
 
 ## 下载与安装
 
-从 [GitHub Releases](https://github.com/qinlinglong/deepseek-harness-desktop/releases) 下载对应平台产物：
+从 [GitHub Releases](https://github.com/qinlinglong/dsh-desktop/releases) 下载对应平台产物：
 
 | 平台 | 安装包 |
 |------|--------|
